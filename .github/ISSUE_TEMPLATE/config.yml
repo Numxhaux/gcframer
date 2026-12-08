@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/VishalRamKN/gcframer/security/advisories/new
+    about: Report it privately, not as a public issue.
+  - name: Documentation
+    url: https://github.com/VishalRamKN/gcframer/tree/main/docs
+    about: The timeline format, audio, colour and EXR, the command line, and the Blender add-on.

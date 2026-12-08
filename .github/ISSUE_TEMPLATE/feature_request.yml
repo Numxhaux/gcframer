@@ -1,0 +1,22 @@
+name: Feature request
+description: Something gcframer could do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The result you want and where gcframer gets in the way. A short example (a shot you'd like to make) helps more than a proposed design.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: Optional. What it might look like in a timeline, on the command line, or in the Blender add-on.
+      render: yaml
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do now
+      description: Optional. How you work around it today, or other tools that do it.

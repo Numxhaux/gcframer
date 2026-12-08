@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+No changes to rendering. Project and packaging only:
+
+- Contributing guide, Code of Conduct, security policy (private reporting through GitHub), and issue and pull request templates.
+- The README lists the licences of both parts: gcframer is MIT, the Blender add-on GPL-3.0-or-later.
+- Package metadata: supported Python versions (3.10–3.15), operating system, audience and topics, and links to the documentation and this changelog on PyPI.
+
 ## 0.5.0
 
 **Fixed**

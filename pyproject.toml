@@ -10,19 +10,34 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.22", "opencv-python-headless>=4.6", "pyyaml>=6", "pillow>=10.1"]
-keywords = ["video", "compositing", "cuda", "gpu", "ken burns", "motion graphics", "nvenc"]
+authors = [{name = "Vishal Ram K N"}]
+keywords = ["video", "compositing", "cuda", "gpu", "ken burns", "motion graphics", "nvenc", "blender", "openexr", "ffmpeg"]
 classifiers = [
   "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Environment :: GPU :: NVIDIA CUDA :: 12",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Multimedia :: Graphics",
   "Topic :: Multimedia :: Video",
-  "Environment :: GPU :: NVIDIA CUDA",
+  "Topic :: Multimedia :: Video :: Conversion",
 ]
 
 [project.urls]
 Homepage = "https://github.com/VishalRamKN/gcframer"
 Source = "https://github.com/VishalRamKN/gcframer"
+Documentation = "https://github.com/VishalRamKN/gcframer/tree/main/docs"
 Issues = "https://github.com/VishalRamKN/gcframer/issues"
+Changelog = "https://github.com/VishalRamKN/gcframer/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*", "PyNvVideoCodec>=2.2"]

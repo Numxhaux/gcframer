@@ -1,5 +1,10 @@
 # gcframer
 
+[![CI](https://github.com/VishalRamKN/gcframer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/VishalRamKN/gcframer/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/gcframer)](https://pypi.org/project/gcframer/)
+[![Python](https://img.shields.io/pypi/pyversions/gcframer)](https://pypi.org/project/gcframer/)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](https://github.com/VishalRamKN/gcframer/blob/main/LICENSE)
+
 **GPU compositing framer: turns stills, image sequences and video clips into finished video.**
 
 ![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes all 144 frames in 1.3 s, the CPU takes 26.8 s, and the result card shows 19.9x faster](https://raw.githubusercontent.com/VishalRamKN/gcframer/main/docs/demo.webp)
@@ -91,6 +96,10 @@ shots:
 | [How it works](https://github.com/VishalRamKN/gcframer/blob/main/docs/how-it-works.md) | The CUDA kernels, encoding from GPU memory, the sound mix; development and tests |
 | [Changelog](https://github.com/VishalRamKN/gcframer/blob/main/CHANGELOG.md) | What changed in each release |
 
+## Contributing
+
+Bug reports, fixes and features are welcome. See [CONTRIBUTING.md](https://github.com/VishalRamKN/gcframer/blob/main/CONTRIBUTING.md) for setting up and running the tests, and the [Code of Conduct](https://github.com/VishalRamKN/gcframer/blob/main/CODE_OF_CONDUCT.md). Report security problems privately, as [SECURITY.md](https://github.com/VishalRamKN/gcframer/blob/main/SECURITY.md) describes.
+
 ## Licence
 
-MIT. See [LICENSE](https://github.com/VishalRamKN/gcframer/blob/main/LICENSE).
+gcframer is MIT-licensed: see [LICENSE](https://github.com/VishalRamKN/gcframer/blob/main/LICENSE). The Blender add-on in [`blender/`](https://github.com/VishalRamKN/gcframer/tree/main/blender) is GPL-3.0-or-later, as all Blender add-ons must be: see [blender/LICENSE](https://github.com/VishalRamKN/gcframer/blob/main/blender/LICENSE). The add-on runs gcframer as a separate program, so gcframer itself stays MIT.

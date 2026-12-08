@@ -1,0 +1,54 @@
+name: Bug report
+description: Something renders wrong, crashes, or doesn't do what the docs say.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead. Error output helps (paste it in full).
+    validations:
+      required: true
+  - type: textarea
+    id: timeline
+    attributes:
+      label: Timeline that shows it
+      description: The smallest timeline (YAML or JSON) that shows the problem, and the command you ran. Replace your own images with any image of the same kind (PNG, EXR, video) if you can't share them.
+      render: yaml
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Command line or Python
+        - Blender add-on
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - GPU (CUDA)
+        - CPU
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: gcframer version
+      description: "`gcframer --version`, and how it was installed, e.g. `pip install \"gcframer[gpu,exr]\"`"
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: System
+      description: |
+        Operating system, Python version, and `ffmpeg -version | head -1`.
+        For GPU problems: `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`.
+        For the add-on: the Blender version.
+    validations:
+      required: true
