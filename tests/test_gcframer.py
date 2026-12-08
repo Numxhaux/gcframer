@@ -571,8 +571,25 @@ def test_audio_mix_delay_volume_and_ducking(tmp_path):
     m = [_band(x, 300, t, t + 0.25) for t in (0.0, 1.5, 2.4, 3.6)]       # music: ramps up, ducks under the voice
     v = [_band(x, 1000, t, t + 0.25) for t in (1.5, 2.4)]
     assert m[0] < 0.3 * m[1], m
-    assert m[2] < 0.5 * m[1] and m[3] > 0.8 * m[1], m
+    # the voice tone is 0.088 per channel (a mono sine upmixed): 20*log10(0.0625 rms / 0.03) * (1 - 1/8) = 5.6 dB
+    assert 0.45 * m[1] < m[2] < 0.6 * m[1] and m[3] > 0.8 * m[1], m
     assert v[0] < 0.002 and v[1] > 0.1, v                                 # the voice starts at 2 s (tone peak 0.125)
+
+
+def test_audio_mix_is_deterministic(tmp_path):
+    """ffmpeg's sidechaincompress + amix graph dropped the ducked track after the voice ended in ~1 run in 15."""
+    from gcframer.audio import AudioTrack, mix
+    _tone(tmp_path / "music.wav", 300, 3)
+    _tone(tmp_path / "voice.wav", 1000, 0.5)
+    tracks = [AudioTrack.parse({"src": "music.wav", "duck": True, "fade_out": 0.5}, str(tmp_path)),
+              AudioTrack.parse({"src": "voice.wav", "start": 1.0, "voice": True}, str(tmp_path))]
+    digests = set()
+    for k in range(15):
+        mix(tracks, 3.0, str(tmp_path / f"m{k}.wav"))
+        x = _pcm(tmp_path / f"m{k}.wav")
+        assert _band(x, 300, 2.0, 2.4) > 0.05                 # the music is back after the voice
+        digests.add(x.tobytes())
+    assert len(digests) == 1
 
 
 def test_audio_ranges_joined(tmp_path):

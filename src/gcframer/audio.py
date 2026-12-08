@@ -6,6 +6,8 @@ keyframed in seconds from the track's start), `fade_in` / `fade_out`, `loop`, `v
 and `duck` (lower this track while any voice track sounds: true or {threshold, ratio, attack, release}).
 Tracks come from the timeline's `audio` (a file or a list), from each shot's `audio` list (start relative to the
 shot), and from video layers with `audio` set (the clip's own sound, in sync with its picture).
+ffmpeg decodes each track; the mixing itself (gains, fades, ducking, sum) is done here in blocks, so the result
+is the same on every run (ffmpeg's own sidechaincompress + amix graph dropped the ducked track at random).
 """
 from __future__ import annotations
 
@@ -14,6 +16,8 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass
+
+import numpy as np
 
 RATE = 48000
 DUCK = {"threshold": 0.03, "ratio": 8.0, "attack": 20.0, "release": 400.0}
@@ -96,87 +100,142 @@ def file_duration(path: str) -> float:
     return float(dur)
 
 
-def _volume_expr(keys) -> str:
-    """Piecewise-linear gain over t (seconds from the track's start), for ffmpeg's volume filter."""
-    (t0, v0) = keys[0]
-    e = f"{keys[-1][1]:.6g}"
-    for (ta, va), (tb, vb) in reversed(list(zip(keys, keys[1:]))):
-        if tb > ta:
-            e = f"if(lt(t\\,{tb:.6g})\\,{va:.6g}+({vb - va:.6g})*(t-{ta:.6g})/{tb - ta:.6g}\\,{e})"
-    return f"if(lt(t\\,{t0:.6g})\\,{v0:.6g}\\,{e})"
+def _decode(t: AudioTrack, dur: float):
+    """An ffmpeg process streaming the track's samples (from its offset, looped if asked) as float32 stereo."""
+    cmd = ["ffmpeg", "-loglevel", "error", "-nostdin"]
+    if t.loop:
+        cmd += ["-stream_loop", "-1"]
+    if t.offset:
+        cmd += ["-ss", f"{t.offset:.6f}"]
+    cmd += ["-i", t.src, "-t", f"{dur:.6f}", "-vn", "-f", "f32le", "-ac", "2", "-ar", str(RATE), "-"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-def mix_command(tracks: list[AudioTrack], total: float, ranges: list[tuple[float, float]], out: str) -> list[str]:
-    """The ffmpeg command that mixes `tracks` over [0, total) seconds and writes the given time ranges, joined,
-    to `out` (WAV)."""
-    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
-    chains, labels = [], []
-    for i, t in enumerate(tracks):
-        if t.loop:
-            cmd += ["-stream_loop", "-1"]
-        cmd += ["-i", t.src]
+def _gain(t: AudioTrack, x: np.ndarray, dur: float) -> np.ndarray:
+    """Volume (constant or keyed) times the fades, at track times x (seconds from the track's start)."""
+    g = np.interp(x, *zip(*t.volume)) if isinstance(t.volume, list) else np.full(len(x), t.volume, np.float64)
+    if t.fade_in:
+        g = g * np.clip(x / min(t.fade_in, dur), 0.0, 1.0)
+    if t.fade_out:
+        fo = min(t.fade_out, dur)
+        g = g * np.clip((dur - x) / fo, 0.0, 1.0)
+    return g
+
+
+class _Ducker:
+    """A sidechain compressor on 10 ms windows: the key's RMS above `threshold` lowers the gain by
+    (1 - 1/ratio) of the excess in dB, reached with the attack time and let go with the release time."""
+    WIN = RATE // 100
+
+    def __init__(self, threshold, ratio, attack, release):
+        self.thr, self.slope = threshold, 1.0 - 1.0 / max(ratio, 1.0)
+        self.a = 1.0 - np.exp(-10.0 / max(attack, 1e-3))      # per 10 ms window (attack/release in ms)
+        self.r = 1.0 - np.exp(-10.0 / max(release, 1e-3))
+        self.env_db = 0.0
+
+    def gains(self, key: np.ndarray) -> np.ndarray:
+        n = len(key)
+        w = self.WIN
+        m = -(-n // w)
+        pad = np.zeros(m * w, np.float32)
+        pad[:n] = np.abs(key).max(axis=1) if key.ndim == 2 else np.abs(key)
+        rms = np.sqrt(np.mean(pad.reshape(m, w).astype(np.float64) ** 2, axis=1))
+        target = np.where(rms > self.thr, -self.slope * 20.0 * np.log10(np.maximum(rms, 1e-12) / self.thr), 0.0)
+        out = np.empty(m)
+        env = self.env_db
+        for k in range(m):                                   # one step per 10 ms: cheap
+            env += (target[k] - env) * (self.a if target[k] < env else self.r)
+            out[k] = env
+        self.env_db = env
+        g = 10.0 ** (np.repeat(out, w)[:n] / 20.0)
+        return g
+
+
+def mix(tracks: list[AudioTrack], total: float, out: str, block: float = 1.0):
+    """Mix the tracks over [0, total) seconds into `out` (24-bit WAV), a block at a time: ffmpeg only decodes
+    each track; trims, delays, volumes, fades, ducking and the sum are done here (deterministic)."""
+    n_total = int(round(total * RATE))
+    spans = []
+    for t in tracks:
         dur = t.duration
         if dur is None:
             dur = (total - t.start) if t.loop else max(file_duration(t.src) - t.offset, 0.0)
         dur = min(dur, max(total - t.start, 0.0))
-        if dur <= 0:
-            continue
-        f = [f"aformat=sample_rates={RATE}:channel_layouts=stereo",
-             f"atrim=start={t.offset:.6f}:duration={dur:.6f}", "asetpts=PTS-STARTPTS"]
-        if isinstance(t.volume, list):
-            f.append(f"volume='{_volume_expr(t.volume)}':eval=frame")
-        elif t.volume != 1.0:
-            f.append(f"volume={t.volume:.6g}")
-        if t.fade_in:
-            f.append(f"afade=t=in:d={min(t.fade_in, dur):.6f}")
-        if t.fade_out:
-            fo = min(t.fade_out, dur)
-            f.append(f"afade=t=out:st={dur - fo:.6f}:d={fo:.6f}")
-        if t.start:
-            f += [f"adelay=delays={round(t.start * 1000)}:all=1", "asetpts=N/SR/TB"]   # timestamps from samples
-        f.append(f"apad=whole_dur={total:.6f}")   # every input spans the whole mix: no filter sees an early end
-        chains.append(f"[{i}:a]" + ",".join(f) + f"[t{i}]")
-        labels.append((f"t{i}", t))
-    if not labels:                                       # nothing audible: silence
-        cmd += ["-f", "lavfi", "-i", f"anullsrc=r={RATE}:cl=stereo"]
-        chains.append(f"[{len(tracks)}:a]anull[t0]")
-        labels = [("t0", AudioTrack(src=""))]
-    voices = [lb for lb, t in labels if t.voice]
-    ducked = [(lb, t) for lb, t in labels if t.duck]
-    if ducked and voices:
-        final = [lb for lb, t in labels if not t.duck and not t.voice]
-        if len(voices) > 1:
-            chains.append("".join(f"[{v}]" for v in voices) + f"amix=inputs={len(voices)}:normalize=0[vmix]")
-            src = "vmix"
-        else:
-            src = voices[0]
-        n = len(ducked)                                  # the voice goes into the mix and keys each ducked track
-        chains.append(f"[{src}]asplit={n + 1}[voice]" + "".join(f"[sc{k}]" for k in range(n)))
-        final.append("voice")
-        for k, (lb, t) in enumerate(ducked):
-            d = t.duck
-            chains.append(f"[{lb}][sc{k}]sidechaincompress=threshold={d['threshold']:.6g}:ratio={d['ratio']:.6g}"
-                          f":attack={d['attack']:.6g}:release={d['release']:.6g}[d{k}]")
-            final.append(f"d{k}")
+        a = int(round(t.start * RATE))
+        b = min(a + int(round(dur * RATE)), n_total)
+        if b > a:
+            spans.append([t, a, b, dur, None, 0])            # track, first/last sample, seconds, decoder, samples read
+    voices = [sp for sp in spans if sp[0].voice]
+    duckers = {id(sp): _Ducker(**{k: sp[0].duck[k] for k in ("threshold", "ratio", "attack", "release")})
+               for sp in spans if sp[0].duck and voices}
+    writer = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "f32le", "-ac", "2", "-ar", str(RATE),
+                               "-i", "-", "-c:a", "pcm_s24le", out], stdin=subprocess.PIPE)
+    step = int(RATE * block)
+    try:
+        for b0 in range(0, n_total, step):
+            b1 = min(b0 + step, n_total)
+            parts = {}
+            for sp in spans:
+                t, a, b, dur, proc, done = sp
+                lo, hi = max(a, b0), min(b, b1)
+                if lo >= hi:
+                    continue
+                if proc is None:
+                    sp[4] = proc = _decode(t, dur)
+                need = hi - lo
+                raw = proc.stdout.read(need * 8)
+                x = np.zeros((need, 2), np.float32)
+                got = np.frombuffer(raw, np.float32).reshape(-1, 2)
+                x[:len(got)] = got
+                tt = (np.arange(lo, hi) - a) / RATE
+                x *= _gain(t, tt, dur)[:, None].astype(np.float32)
+                sp[5] = done + need
+                parts[id(sp)] = (lo - b0, x)
+            buf = np.zeros((b1 - b0, 2), np.float32)
+            key = np.zeros((b1 - b0, 2), np.float32)
+            for sp in voices:
+                if id(sp) in parts:
+                    o, x = parts[id(sp)]
+                    key[o:o + len(x)] += x
+            dk = {k: d.gains(key) for k, d in duckers.items()}
+            for sp in spans:
+                if id(sp) in parts:
+                    o, x = parts[id(sp)]
+                    if id(sp) in dk:
+                        x = x * dk[id(sp)][o:o + len(x), None].astype(np.float32)
+                    buf[o:o + len(x)] += x
+            writer.stdin.write(buf.tobytes())
+    finally:
+        writer.stdin.close()
+        rc = writer.wait()
+        for sp in spans:
+            if sp[4] is not None:
+                sp[4].kill()
+                sp[4].wait()
+    if rc != 0:
+        raise RuntimeError("writing the audio mix failed")
+
+
+def cut(src: str, ranges: list[tuple[float, float]], out: str):
+    """The given time ranges of one audio file, joined, into `out`."""
+    if len(ranges) == 1:
+        a, b = ranges[0]
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af",
+               f"atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS", "-c:a", "pcm_s24le", out]
     else:
-        final = [lb for lb, _ in labels]
-    mix = "".join(f"[{lb}]" for lb in final)
-    mix += f"amix=inputs={len(final)}:normalize=0:duration=longest" if len(final) > 1 else "anull"
-    mix += f",apad=whole_dur={total:.6f},atrim=end={total:.6f}"
-    if len(ranges) == 1 and ranges[0] == (0.0, total):
-        chains.append(mix + "[out]")
-    else:
-        chains.append(mix + f",asplit={len(ranges)}" + "".join(f"[m{k}]" for k in range(len(ranges))))
-        for k, (a, b) in enumerate(ranges):
-            chains.append(f"[m{k}]atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS[r{k}]")
-        chains.append("".join(f"[r{k}]" for k in range(len(ranges))) + f"concat=n={len(ranges)}:v=0:a=1[out]")
-    length = sum(b - a for a, b in ranges)              # hard stop, whatever the graph does
-    return cmd + ["-filter_complex", ";".join(chains), "-map", "[out]", "-t", f"{length:.6f}", "-c:a", "pcm_s24le", out]
+        g = f"[0:a]asplit={len(ranges)}" + "".join(f"[m{k}]" for k in range(len(ranges))) + ";"
+        g += ";".join(f"[m{k}]atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS[r{k}]" for k, (a, b) in enumerate(ranges))
+        g += ";" + "".join(f"[r{k}]" for k in range(len(ranges))) + f"concat=n={len(ranges)}:v=0:a=1[out]"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", g, "-map", "[out]",
+               "-c:a", "pcm_s24le", out]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"cutting the audio failed: {p.stderr.strip()[-1000:]}")
 
 
 def prepare(tl, frame_ranges, workdir: str):
     """(audio file, offset in seconds) for the encoder, or (None, 0): a plain single track is used as it is,
-    anything else is mixed into workdir/mix.wav first."""
+    anything else is mixed into workdir/mix.wav first (and cut to the rendered ranges)."""
     tracks = tl.audio_tracks
     if not tracks:
         return None, 0.0
@@ -184,12 +243,15 @@ def prepare(tl, frame_ranges, workdir: str):
         raise RuntimeError("audio needs ffmpeg on the PATH")
     if len(tracks) == 1 and tracks[0].plain and len(frame_ranges) == 1:
         return tracks[0].src, frame_ranges[0][0] / tl.fps
-    out = os.path.join(workdir, "mix.wav")
+    total = tl.frame_count / tl.fps
+    full = os.path.join(workdir, "mix_full.wav")
+    mix(tracks, total, full)
     ranges = [(a / tl.fps, b / tl.fps) for a, b in frame_ranges]
-    p = subprocess.run(mix_command(tracks, tl.frame_count / tl.fps, ranges, out), capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"mixing the audio failed: {p.stderr.strip()[-2000:]}")
+    if ranges == [(0.0, total)]:
+        return full, 0.0
+    out = os.path.join(workdir, "mix.wav")
+    cut(full, ranges, out)
     return out, 0.0
 
 
-__all__ = ["AudioTrack", "prepare", "mix_command", "file_duration"]
+__all__ = ["AudioTrack", "prepare", "mix", "cut", "file_duration"]
