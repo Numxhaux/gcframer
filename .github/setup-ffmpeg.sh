@@ -7,7 +7,15 @@ dir="$HOME/ffmpeg"
 url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"
 if [ ! -x "$dir/bin/ffmpeg" ]; then
   mkdir -p "$dir"
-  curl -sfL --retry 3 --max-time 300 "$url" | tar -xJ -C "$dir" --strip-components=1
+  if ! (curl -sfL --retry 3 --retry-all-errors --max-time 300 "$url" -o /tmp/ffmpeg.tar.xz \
+        && tar -xJf /tmp/ffmpeg.tar.xz -C "$dir" --strip-components=1); then
+    echo "the static ffmpeg build is unavailable; installing Ubuntu's package instead" >&2
+    rm -rf "$dir"
+    "$(dirname "$0")/apt-install.sh" ffmpeg
+    ffmpeg -hide_banner -version | head -1
+    exit 0
+  fi
+  rm -f /tmp/ffmpeg.tar.xz
 fi
 echo "$dir/bin" >> "$GITHUB_PATH"
 "$dir/bin/ffmpeg" -hide_banner -version | head -1

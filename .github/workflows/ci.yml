@@ -29,13 +29,14 @@ jobs:
       - run: gcframer render examples/demo/timeline.yaml -o demo.mp4 --frames 0:48 --backend cpu
 
   blender:
-    # The Blender add-on, inside Blender: the oldest supported (4.2), the current LTS (4.5) and the newest release
+    # The Blender add-on, inside Blender: the oldest supported (4.2), the 4.5 LTS and the newest release. Pinned
+    # versions: the cache key is known up front, so a normal run doesn't contact blender.org at all.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        blender: ["4.2", "4.5", "5.3"]
+        blender: ["4.2.23", "4.5.17", "5.3.1"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -48,22 +49,12 @@ jobs:
       - name: ffmpeg (static build from GitHub, cached)
         run: .github/setup-ffmpeg.sh
       - run: pip install -e ".[dev]"
-      - name: Find the latest Blender ${{ matrix.blender }}
-        id: find
-        run: |
-          f=$(curl -sf --retry 3 https://download.blender.org/release/Blender${{ matrix.blender }}/ | grep -o "blender-${{ matrix.blender }}\.[0-9]*-linux-x64.tar.xz" | sort -Vu | tail -1)
-          echo "file=$f" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:
           path: ~/blender
-          key: ${{ steps.find.outputs.file }}
-      - name: Download Blender
-        run: |
-          if [ ! -x ~/blender/blender ]; then
-            mkdir -p ~/blender
-            curl -sfL --retry 3 https://download.blender.org/release/Blender${{ matrix.blender }}/${{ steps.find.outputs.file }} | tar -xJ -C ~/blender --strip-components=1
-          fi
-          ~/blender/blender --version 2>/dev/null | head -1 || true      # may need the libraries below first
+          key: blender-${{ matrix.blender }}-linux-x64.tar.xz
+      - name: Blender ${{ matrix.blender }}
+        run: .github/setup-blender.sh ${{ matrix.blender }}
       - name: Blender's system libraries (only if it can't start without them)
         run: |
           if ! ~/blender/blender -b --factory-startup --python-expr "import bpy" >/dev/null 2>&1; then
