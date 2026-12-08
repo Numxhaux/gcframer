@@ -1,0 +1,165 @@
+# gcframer
+
+**GPU compositing framer: turns stills, image sequences and video clips into finished video.**
+
+![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes 144 frames in 2.2 s while the CPU is on frame 21, and the result card shows 11x faster](docs/demo.webp)
+
+<sub>Made by [examples/paintings/showcase.py](examples/paintings/showcase.py): the build-up, then a replay of real per-frame timings from both backends. Painting: Aert van der Neer, *The Farrier* (1650s), The Metropolitan Museum of Art, [Open Access](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access) (CC0).</sub>
+
+gcframer takes rendered or painted stills, image sequences or video clips, plus a timeline file (YAML or JSON), and produces a finished video. It handles camera moves (zoom and pan), animated fire and smoke sprites, rising embers, light flicker, titles and captions, crossfades, wipes, colour washes, grading and film grain. The compositing runs in custom CUDA kernels through [CuPy](https://cupy.dev), and the video is encoded with NVENC. Without an NVIDIA GPU, it falls back to a numpy/OpenCV CPU path that gives the same picture.
+
+It was built to composite a long-form narrated history series from Blender stills, where a CPU compositor took about an hour per episode.
+
+## Speed
+
+Measured on a laptop: Intel Core i5-12450H (12 threads) and an RTX 3050 Laptop GPU (4 GB, PCIe 4.0 x8), 1920×1080 frames at 24 fps.
+
+| | CPU (numpy + OpenCV) | GPU (CUDA) | Speedup |
+|---|---|---|---|
+| Demo timeline, compositing | 184 ms/frame | **8.4 ms/frame** | 22× |
+| Fire shot of the paintings example, compositing | 165 ms/frame | **15.1 ms/frame** | 11× |
+| 1080p H.264 video as the plate, with a camera move and caption | 73.9 ms/frame | **14.2 ms/frame** | 5.2× |
+| Demo timeline, full render to H.264 (x264 on the CPU, NVENC on the GPU) | 4.8 fps | **75 fps** | 16× |
+
+*Compositing* means building each finished frame into host memory, without encoding (`gcframer bench`). The fire shot costs the GPU more than the demo because it resamples a 4000-pixel painting every frame. The two timelines stress different steps, so CPU and GPU costs don't rise and fall together. At the full-render rate, an hour of 24 fps video takes about 19 minutes on the GPU and 5 hours on the CPU.
+
+## Install
+
+From a clone of this repository:
+
+```bash
+pip install .            # CPU only
+pip install ".[gpu]"     # + CuPy and the CUDA runtime/NVRTC wheels (no CUDA toolkit install needed)
+```
+
+You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path.
+
+## Quick start
+
+```bash
+python examples/make_demo_assets.py                    # procedural demo images (no downloads)
+gcframer render examples/demo/timeline.yaml -o demo.mp4
+gcframer sheet  examples/demo/timeline.yaml -o sheet.png   # start / middle / end of every shot
+gcframer bench  examples/demo/timeline.yaml --backend cpu  # compare with --backend gpu
+
+python examples/paintings/fetch.py                     # three public-domain paintings (8 MB)
+gcframer render examples/paintings/timeline.yaml -o paintings.mp4
+python examples/paintings/showcase.py -o showcase.mp4  # the README animation, with your own CPU vs GPU timings
+```
+
+From Python:
+
+```python
+from gcframer import Timeline, Renderer, get_backend
+
+tl = Timeline.load("timeline.yaml")
+r = Renderer(tl, get_backend("auto"))      # "gpu", "cpu" or "auto"
+frame = r.frame(120)                        # (H, W, 3) uint8 RGB numpy array
+```
+
+`Renderer(..., overlay=fn)` calls `fn(shot, frame_index, rgb)` on every finished frame, for anything the layers don't cover. It runs on the host, so for text prefer the `text` layer, which is drawn once and blended on the GPU.
+
+## Timeline
+
+```yaml
+width: 1920
+height: 1080
+fps: 24
+audio: narration.wav                 # optional, muxed when rendering the whole timeline
+grade: {saturation: 1.06, grain: 0.012, grain_scale: 2}    # default for every shot
+
+shots:
+  - id: camp
+    duration: 6                      # or start/end in seconds
+    transition: 1.0                  # crossfade from the previous shot, centred on the cut
+    fade_in: 0.5                     # also fade_out, fade_color
+    move: {zoom: [1.05, 1.18], pan: [[0.2, 0.3], [-0.2, -0.1]], ease: 0.85}
+    wash: {color: [1, 1, 1], amount: {keys: [[4, 0], [6, 0.8]]}}
+    layers:
+      - type: image                  # plate: cover-fitted, follows the move
+        name: plate
+        src: night.png               # or a glob for an image sequence: "render/shot12/*.png"
+        lift: {k: 1.6, tint: [1.04, 1.0, 0.95]}
+        flicker: {depth: 0.18, waves: [[0.07, 11, 0], [0.05, 17.3, 1]]}
+        gain: {keys: [[0, 0.4], [1.5, 1.0]]}
+      - type: sprite                 # animated sequence anchored on the plate, screen-blended
+        frames: flame/*.png
+        mask: flame_mask.png
+        loop_start: 24
+        loop_blend: 24
+        anchor: [0.55, 0.93]         # fractions of the plate: moves with the camera
+        pivot: [0.5, 0.96]           # the sprite's point that sits on the anchor
+        height: 0.3                  # sprite height / plate height
+        color: [1.95, 1.5, 1.2]
+        glow: {downscale: 8, sigma: 9, strength: 0.38}
+      - type: particles              # embers / sparks
+        count: 170
+        anchor: [0.55, 0.9]
+        scale: 0.22
+        density: 0.7
+      - type: image                  # RGBA layer (people, foreground), composited over
+        src: people.png
+      - type: image                  # a video clip works like any image layer (ProRes 4444 / VP9 alpha kept)
+        src: smoke.mov
+        video_start: 2.0             # seconds into the clip at the shot's start
+        speed: 0.5                   # playback speed (also for image sequences)
+        loop: true                   # loop instead of holding the last frame
+      - type: text                   # title or caption: drawn once, blended on the GPU
+        text: "The first fire\nwas the first story"
+        font: fonts/Serif.ttf        # optional; Pillow's built-in font otherwise
+        size: 0.05                   # font size / frame height
+        position: [0.5, 0.85]        # fractions of the frame (animatable)
+        anchor: [0.5, 1.0]           # the point of the text block placed at position
+        start: 1.0                   # seconds from the shot's start; also end
+        fade: 0.5                    # or fade_in / fade_out
+        stroke: {width: 0.0015, color: [0, 0, 0]}
+        shadow: {offset: [0, 0.003], blur: 0.01, opacity: 0.6}
+        backing: {opacity: 0.4, padding: [0.03, 0.015], softness: 0.02}
+      - type: group                  # composite several layers, then crossfade or wipe them in as one
+        opacity: {keys: [[2.5, 0], [3.5, 1]]}
+        wipe: {axis: x, position: 0.5, softness: 0.24}
+        layers: [...]
+```
+
+**Animated values.** Any numeric setting marked as animatable (`opacity`, `gain`, `height`, `anchor`, `density`, `color`, lift `k` and `tint`, wash `amount`, ...) can be a constant or `{keys: [[t, value], ...], ease: smooth|linear}`. Times are seconds from the shot's start.
+
+**Layer reference**
+
+| Layer | Key settings |
+|---|---|
+| `image` | `src` (image, glob for a sequence, or video file), `video_start`, `speed`, `loop`, `fit` cover/contain, `move` (overrides the shot's move), `interp` lanczos/cubic/linear, `border` reflect/replicate/constant, `lift`, `gain`, `flicker`, `opacity`, `sequence_fps` |
+| `sprite` | `frames`, `mask`, `fps`, `offset`, `loop_start`, `loop_blend`, `anchor`, `pivot`, `height`, `gamma`, `color`, `clip`, `glow`, `interp`, `attach` |
+| `particles` | `count`, `seed`, `density`, `anchor`, `scale`, `speed`, `rise`, `spread`, `wobble`, `twinkle`, `radius`, `min_radius`, `color`, `glow`, `attach` |
+| `group` | `layers`, `opacity`, `wipe` {`axis`, `position`, `softness`, `wobble`, `fill`, `invert`} |
+| `text` | `text` (`\n` for new lines), `font`, `size`, `position`, `anchor`, `align` left/center/right, `line_spacing`, `color`, `opacity`, `start`, `end`, `fade` / `fade_in` / `fade_out`, `stroke`, `shadow` {`offset`, `blur`, `gain`, `color`, `opacity`}, `backing` {`padding`, `softness`, `color`, `opacity`}, `graded` |
+
+Sprites and particles attach to the first image layer of their list, or to the one named in `attach`.
+
+**Video clips.** An image layer whose `src` is a video file (`.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.mxf`) plays the clip from the shot's start at the clip's own frame rate, then holds its last frame unless `loop` is set. Clips with an alpha channel (ProRes 4444, VP9 WebM) are composited with their transparency. Limits: the clip's own audio is ignored (only the timeline's `audio` track is used), and clips with a variable frame rate, such as phone recordings, are timed by their average rate, so convert them to a constant rate first (`ffmpeg -i in.mp4 -fps_mode cfr -r 30 out.mp4`) if exact timing matters.
+
+Text sizes and offsets are fractions of the frame height. At the top level of a shot, text is composited after the grade, so grain and saturation don't touch it; set `graded: true` to put it under the grade, in list order. Inside a group, text is composited in place. Text crossfades and fades with its shot.
+
+## How it works
+
+- **Warp kernel.** Affine resampling with OpenCV's Lanczos4, cubic and linear weights, and its border modes. Camera moves are axis-aligned, so the warp runs as two 1-D passes (8 + 8 taps instead of 64). Premultiplication happens per tap, so RGBA edges stay clean. Images stay in GPU memory in their file's 8/16-bit type, which takes a quarter of the space of float, and an LRU cache drops the least recently used.
+- **Fused per-pixel kernels.** Layer-over (clip, lift, gain, opacity, blend), grade (saturation and grain) and quantisation each run in one pass.
+- **Bounded effects.** Sprites, glow and particles are computed only inside their on-screen box. The glow box is aligned to the downscale grid, so the result is identical to a full-frame computation.
+- **Deterministic grain.** Grain comes from a counter-based hash, not RNG state, so the CPU and GPU produce the same noise and any frame can be rendered on its own.
+- **Text drawn once.** Each text layer is rasterised once with Pillow into four masks (backing, shadow, stroke, fill). The shadow blur and soft backing are part of that step, so each frame is one kernel pass over the text's box (about 0.2 ms for a two-line caption with all four masks). Moving text is shifted with sub-pixel accuracy.
+- **Video and sequences decoded ahead.** Video clips are decoded by ffmpeg in a background process, a few frames ahead of the renderer, so decoding overlaps with compositing (`--video-decode nvdec` uses the GPU's decoder instead). Image sequences are read by a small thread pool the same way. Frames are exact: a clip's frame *i* is shown from *i / fps*, with accurate seeks when the renderer jumps.
+- **Hidden layers skipped.** Layers fully covered by an opaque layer above them aren't composited.
+- **Encoding.** ffmpeg runs in a writer thread fed from pinned host buffers, so encoding overlaps with compositing.
+
+The CPU backend is the reference implementation. The test suite checks the GPU kernels against it: warps against OpenCV and against an exact float64 Lanczos, plus noise, splats, blur, and whole frames, which must reach PSNR above 45 dB.
+
+## Development
+
+```bash
+pip install -e ".[gpu,dev]"
+python examples/make_demo_assets.py
+pytest -q                 # GPU tests are skipped when CuPy or a GPU is missing
+```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

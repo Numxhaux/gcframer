@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcframer"
+dynamic = ["version"]
+description = "Turn stills, image sequences and video clips into finished video: camera moves, fire, embers, text, grading, composited on the GPU (CUDA) with NVENC output."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22", "opencv-python-headless>=4.6", "pyyaml>=6", "pillow>=10.1"]
+keywords = ["video", "compositing", "cuda", "gpu", "ken burns", "motion graphics", "nvenc"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Video",
+  "Environment :: GPU :: NVIDIA CUDA",
+]
+
+[project.optional-dependencies]
+gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+gcframer = "gcframer.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "gcframer.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

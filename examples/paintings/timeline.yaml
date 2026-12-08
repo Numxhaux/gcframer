@@ -1,0 +1,73 @@
+# Three public-domain paintings brought to motion (the README animation).
+#   python examples/make_demo_assets.py      # the flame sprite
+#   python examples/paintings/fetch.py       # the paintings (Met Open Access, CC0)
+#   gcframer render examples/paintings/timeline.yaml -o paintings.mp4
+width: 1920
+height: 1080
+fps: 24
+grade: {saturation: 1.04, grain: 0.01, grain_scale: 2}
+
+shots:
+  - id: sunset                          # Kuindzhi, Red Sunset
+    duration: 5
+    fade_in: 1.0
+    move: {zoom: [1.0, 1.12], pan: [[0.0, 0.2], [0.0, 0.05]], ease: 0.85}
+    layers:
+      - {type: image, src: assets/red_sunset.jpg}
+      - type: text
+        text: "gcframer"
+        size: 0.11
+        position: {keys: [[0.8, [0.5, 0.30]], [4.6, [0.5, 0.28]]], ease: linear}
+        color: [1.0, 0.93, 0.8]
+        start: 0.8
+        end: 4.6
+        fade: 0.6
+        shadow: {offset: [0, 0.004], blur: 0.012, gain: 2.0, opacity: 0.55}
+
+  - id: farrier                         # van der Neer, The Farrier: the painted fire comes alive
+    duration: 6
+    transition: 1.0
+    move: {zoom: [1.1, 1.3], pan: [[0.2, 0.8], [0.55, 0.8]], ease: 0.85}
+    layers:
+      - type: image
+        name: plate
+        src: assets/the_farrier.jpg
+        lift: {k: 1.5, tint: [1.04, 1.0, 0.94]}
+        flicker: {depth: 0.16, waves: [[0.07, 11, 0], [0.05, 17.3, 1], [0.04, 6.1, 0]]}
+      - type: sprite
+        frames: ../demo/assets/flame/*.png
+        mask: ../demo/assets/flame_mask.png
+        loop_start: 24
+        loop_blend: 24
+        anchor: [0.712, 0.893]
+        pivot: [0.5, 0.96]
+        height: 0.085
+        opacity: 0.75                                 # let the painted flames show through
+        gamma: 1.15
+        color: [1.5, 1.1, 0.85]
+        clip: 0.985
+        glow: {downscale: 8, sigma: 9, strength: 0.32, clip: 0.6}
+      - type: particles
+        count: 140
+        anchor: [0.712, 0.86]
+        scale: 0.12
+        density: 0.6
+        color: [1.3, 0.5, 0.12]
+      - type: text
+        text: "Stills in, motion out."
+        size: 0.045
+        position: [0.5, 0.9]
+        anchor: [0.5, 1.0]
+        color: [0.97, 0.94, 0.88]
+        start: 1.2
+        end: 5.4
+        fade: 0.5
+        shadow: {offset: [0, 0.003], blur: 0.008, gain: 2.0, opacity: 0.7}
+
+  - id: dawn                            # Richards, Lake Squam from Red Hill
+    duration: 5
+    transition: 1.5
+    fade_out: 1.0
+    move: {zoom: [1.15, 1.02], pan: [[0.3, 0.6], [-0.2, 0.0]], ease: 0.85}
+    layers:
+      - {type: image, src: assets/lake_squam.jpg}

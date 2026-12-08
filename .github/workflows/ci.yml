@@ -1,0 +1,18 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -e ".[dev]"
+      - run: python examples/make_demo_assets.py
+      - run: pytest -q          # GPU tests are skipped on runners without CUDA
+      - run: gcframer render examples/demo/timeline.yaml -o demo.mp4 --frames 0:48 --backend cpu

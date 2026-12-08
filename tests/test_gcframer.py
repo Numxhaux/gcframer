@@ -1,0 +1,416 @@
+"""Tests. CPU tests run everywhere; GPU parity tests run when CuPy and an NVIDIA GPU are present."""
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from gcframer import Anim, Renderer, Timeline
+from gcframer.backends import CPUBackend, get_backend
+from gcframer.render import hash_noise, plate_transform
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEMO = os.path.join(HERE, "..", "examples", "demo")
+
+
+def _gpu():
+    try:
+        be = get_backend("gpu")
+        return be
+    except Exception:
+        return None
+
+
+GPU = _gpu()
+needs_gpu = pytest.mark.skipif(GPU is None, reason="no CUDA GPU / CuPy")
+
+
+@pytest.fixture(scope="session")
+def demo_timeline():
+    if not os.path.exists(os.path.join(DEMO, "assets", "dusk.png")):
+        subprocess.check_call([sys.executable, os.path.join(HERE, "..", "examples", "make_demo_assets.py")])
+    return Timeline.load(os.path.join(DEMO, "timeline.yaml"))
+
+
+def psnr(a, b):
+    mse = np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2)
+    return 99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse)
+
+
+# ---------------------------------------------------------------- timeline
+def test_anim_constant_and_keys():
+    assert Anim(2.5)(10) == 2.5
+    a = Anim({"keys": [[0, 0], [2, 1]], "ease": "linear"})
+    assert a(-1) == 0 and a(1) == pytest.approx(.5) and a(5) == 1
+    s = Anim({"keys": [[0, 0], [2, 1]]})
+    assert s(.5) < .25                       # smoothstep starts slow
+    v = Anim({"keys": [[0, [0, 0]], [1, [2, 4]]], "ease": "linear"})
+    assert np.allclose(v(.5), [1, 2])
+
+
+def test_paintings_example_parses(demo_timeline):
+    tl = Timeline.load(os.path.join(HERE, "..", "examples", "paintings", "timeline.yaml"))   # images not needed to parse
+    assert [s.id for s in tl.shots] == ["sunset", "farrier", "dawn"] and tl.frame_count == 384
+
+
+def test_timeline_sequencing(tmp_path):
+    tl = Timeline({"fps": 10, "shots": [{"id": "a", "duration": 1.5}, {"id": "b", "duration": 2}]}, str(tmp_path))
+    assert tl.frame_count == 35
+    assert tl.shots[1].start == 1.5 and tl.frames_of(1) == (15, 35)
+    assert tl.shot_at(1.49) == 0 and tl.shot_at(1.5) == 1
+
+
+def test_timeline_errors(tmp_path):
+    with pytest.raises(ValueError):
+        Timeline({"shots": [{"id": "a"}]}, str(tmp_path))
+    with pytest.raises(ValueError):
+        Timeline({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "particles"}]}]}, str(tmp_path))
+    with pytest.raises(ValueError):
+        Timeline({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "nope"}]}]}, str(tmp_path))
+
+
+def test_plate_transform_cover_fit():
+    M = plate_transform(2560, 1440, 1920, 1080, 1.0, 0, 0)
+    assert M[0, 0] == pytest.approx(.75) and M[0, 2] == pytest.approx(0)
+    M = plate_transform(2000, 2000, 1920, 1080, 1.0, 0, 0)       # square plate: fits width, centred
+    assert M[0, 0] == pytest.approx(.96) and M[1, 2] == pytest.approx(-420)
+    M = plate_transform(2000, 2000, 1920, 1080, 1.0, 0, -1)      # pan to the top edge
+    assert M[1, 2] == pytest.approx(0)
+    M = plate_transform(2000, 2000, 1920, 1080, 1.0, 0, 1)       # pan to the bottom edge
+    assert M[1, 2] == pytest.approx(-840)
+
+
+# ---------------------------------------------------------------- rendering (CPU)
+def test_cpu_render_demo(demo_timeline):
+    r = Renderer(demo_timeline, CPUBackend())
+    f = r.frame(0)
+    assert f.shape == (1080, 1920, 3) and f.dtype == np.uint8
+    assert f.mean() < 20                              # fading in from black
+    mid = r.frame(demo_timeline.frames_of(1)[0] + 60)
+    assert 10 < mid.mean() < 200
+    fire = (mid[..., 0] > 200) & (mid[..., 2] < 170)  # bright orange flame pixels
+    assert fire.sum() > 500
+
+
+def test_hash_noise_is_standard_normal():
+    n = hash_noise(np, 256, 256, 0, 7)
+    assert abs(float(n.mean())) < .02 and abs(float(n.std()) - 1) < .02
+    assert not np.array_equal(n, hash_noise(np, 256, 256, 0, 8))
+    assert np.array_equal(n, hash_noise(np, 256, 256, 0, 7))
+
+
+# ---------------------------------------------------------------- GPU parity
+@needs_gpu
+def test_gpu_noise_matches_cpu():
+    a = hash_noise(np, 64, 96, 3, 11)
+    b = GPU.to_host(hash_noise(GPU.xp, 64, 96, 3, 11))
+    assert np.abs(a - b).max() < 1e-4
+
+
+@needs_gpu
+@pytest.mark.parametrize("interp", ["linear", "cubic", "lanczos"])
+@pytest.mark.parametrize("border", ["constant", "replicate", "reflect"])
+def test_gpu_warp_matches_opencv(interp, border):
+    rng = np.random.default_rng(0)
+    src = (rng.random((90, 120, 3)) * 255).astype(np.uint8)
+    inv = np.array([[0.73, 0.0, -9.3], [0.0, 0.73, -4.1]])
+    cpu = CPUBackend()
+    a = cpu.warp(cpu.image(src, False), inv, (200, 150), interp, border)
+    b = GPU.to_host(GPU.warp(GPU.image(src, False), inv, (200, 150), interp, border))
+    # OpenCV snaps the sub-pixel position to 1/32 (worst on noise, ~0.003 mean for Lanczos); the kernel does not.
+    # Exactness is checked against a float64 reference in test_gpu_lanczos_exact.
+    assert np.abs(a - b).max() < 0.04 and np.abs(a - b).mean() < 0.006
+
+
+def _lanczos_ref(src, inv, W, H):
+    sh, sw, C = src.shape
+    out = np.zeros((H, W, C))
+    for y in range(H):
+        for x in range(W):
+            sx, sy = inv[0, 0] * x + inv[0, 2], inv[1, 1] * y + inv[1, 2]
+            x0, y0 = int(np.floor(sx)), int(np.floor(sy))
+            ws = []
+            for f in (sx - x0, sy - y0):
+                d = (f + 3 - np.arange(8)) * np.pi
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    w = np.where(np.abs(d) < 1e-9, 1.0, np.sin(d / 4) * np.sin(d) / (d * d / 4))
+                ws.append(w / w.sum())
+            for j in range(8):
+                for i in range(8):
+                    yy, xx = y0 - 3 + j, x0 - 3 + i
+                    if 0 <= yy < sh and 0 <= xx < sw:
+                        out[y, x] += ws[0][i] * ws[1][j] * src[yy, xx]
+    return out
+
+
+@needs_gpu
+def test_gpu_lanczos_exact():
+    rng = np.random.default_rng(0)
+    src = (rng.random((40, 50, 3)) * 255).astype(np.uint8)
+    inv = np.array([[0.73, 0.0, -3.3], [0.0, 0.73, -2.1]])
+    b = GPU.to_host(GPU.warp(GPU.image(src, False), inv, (30, 25), "lanczos", "constant"))
+    assert np.abs(b - _lanczos_ref(src.astype(np.float64) / 255, inv, 30, 25)).max() < 1e-5
+
+
+@needs_gpu
+def test_gpu_premultiplied_warp():
+    rng = np.random.default_rng(1)
+    src = (rng.random((50, 60, 4)) * 255).astype(np.uint8)
+    inv = np.array([[0.5, 0.0, 3.0], [0.0, 0.5, 2.0]])
+    cpu = CPUBackend()
+    a = cpu.warp(cpu.image(src, True), inv, (80, 70), "lanczos", "constant")
+    b = GPU.to_host(GPU.warp(GPU.image(src, True), inv, (80, 70), "lanczos", "constant"))
+    assert np.abs(a - b).max() < 0.03
+
+
+@needs_gpu
+def test_gpu_splat_and_blur_match_cpu():
+    cpu = CPUBackend()
+    px, py, pr = np.array([10.3, 50.0, 79.5]), np.array([12.0, 30.7, 59.0]), np.array([1.0, 3.4, 2.0])
+    pc = np.array([[1, .5, .1], [.2, .3, 1], [1, 1, 1]])
+    a = cpu.splat(60, 80, px, py, pr, pc)
+    b = GPU.to_host(GPU.splat(60, 80, px, py, pr, pc))
+    assert np.abs(a - b).max() < 1e-5
+    a2 = cpu.blur(a, 3.0)
+    b2 = GPU.to_host(GPU.blur(GPU.asarray(a), 3.0))
+    assert np.abs(a2 - b2).max() < 1e-4
+
+
+@needs_gpu
+def test_gpu_frames_match_cpu(demo_timeline):
+    rc, rg = Renderer(demo_timeline, CPUBackend()), Renderer(demo_timeline, GPU)
+    for i in range(len(demo_timeline.shots)):
+        f0, f1 = demo_timeline.frames_of(i)
+        for g in (f0 + 2, (f0 + f1) // 2, f1 - 2):
+            p = psnr(rc.frame(g), rg.frame(g))
+            assert p > 45, f"shot {i} frame {g}: PSNR {p:.1f} dB"
+
+
+# ---------------------------------------------------------------- groups, wipes, sequences, fit
+def _solid(path, rgb, size=(64, 36)):
+    import cv2
+    cv2.imwrite(str(path), np.full((size[1], size[0], 3), rgb[::-1], np.uint8))
+
+
+def test_group_crossfade_and_wipe(tmp_path):
+    _solid(tmp_path / "red.png", (255, 0, 0))
+    _solid(tmp_path / "blue.png", (0, 0, 255))
+    d = {"width": 64, "height": 36, "fps": 10, "shots": [{"id": "a", "duration": 2, "layers": [
+        {"type": "image", "src": "red.png"},
+        {"type": "group", "opacity": {"keys": [[0, 0], [1, 1]], "ease": "linear"}, "layers": [{"type": "image", "src": "blue.png"}]}]}]}
+    r = Renderer(Timeline(d, str(tmp_path)), CPUBackend())
+    assert r.frame(0)[..., 0].mean() > 250 and r.frame(15)[..., 2].mean() > 250
+    mid = r.frame(5)
+    assert 110 < mid[..., 0].mean() < 145 and 110 < mid[..., 2].mean() < 145
+    d["shots"][0]["layers"][1] = {"type": "group", "wipe": {"position": 0.5, "softness": 0.1},
+                                  "layers": [{"type": "image", "src": "blue.png"}]}
+    f = Renderer(Timeline(d, str(tmp_path)), CPUBackend()).frame(0)
+    assert f[:, :20, 0].mean() > 250 and f[:, -20:, 2].mean() > 250     # red left, blue right
+
+
+def test_image_sequence_and_contain(tmp_path):
+    (tmp_path / "seq").mkdir()
+    for i, c in enumerate([(255, 0, 0), (0, 255, 0), (0, 0, 255)]):
+        _solid(tmp_path / "seq" / f"{i:04d}.png", c, size=(64, 18))       # 32:9 frames
+    d = {"width": 64, "height": 36, "fps": 10, "shots": [{"id": "a", "duration": 1, "layers": [
+        {"type": "image", "src": "seq/*.png", "fit": "contain", "border": "constant"}]}]}
+    r = Renderer(Timeline(d, str(tmp_path)), CPUBackend())
+    f0, f1, f9 = r.frame(0), r.frame(1), r.frame(9)
+    assert f0[18, 32, 0] > 250 and f1[18, 32, 1] > 250 and f9[18, 32, 2] > 250   # one file per frame, held at the end
+    assert f0[:5].max() < 5 and f0[-5:].max() < 5                                    # letterbox bars
+
+
+def test_frame_exact_shot_ownership(tmp_path):
+    tl = Timeline({"fps": 24, "shots": [{"id": "a", "duration": 4.179}, {"id": "b", "duration": 1}]}, str(tmp_path))
+    end_a = tl.frames_of(0)[1]                    # round(100.3) = 100
+    assert tl.shot_at_frame(end_a - 1) == 0 and tl.shot_at_frame(end_a) == 1
+
+
+# ---------------------------------------------------------------- text
+def _text_tl(tmp_path, text_layer, grain=0.0, size=(320, 180)):
+    _solid(tmp_path / "grey.png", (100, 100, 100))
+    d = {"width": size[0], "height": size[1], "fps": 10, "grade": {"grain": grain},
+         "shots": [{"id": "a", "duration": 2, "layers": [{"type": "image", "src": "grey.png"}, dict(type="text", **text_layer)]}]}
+    return Timeline(d, str(tmp_path))
+
+
+def test_text_timing_and_fade(tmp_path):
+    from gcframer.render import text_alpha
+    L = _text_tl(tmp_path, {"text": "Hi", "start": 0.5, "end": 1.5, "fade": 0.2}).shots[0].layers[1]
+    assert text_alpha(L, 0.4, 2) == 0 and text_alpha(L, 1.5, 2) == 0
+    assert text_alpha(L, 1.0, 2) == 1 and 0 < text_alpha(L, 0.55, 2) < 0.5
+    r = Renderer(_text_tl(tmp_path, {"text": "Hi", "start": 0.5, "size": 0.3}), CPUBackend())
+    assert r.frame(0).max() <= 101 and r.frame(10).max() == 255     # hidden before start, white text after
+
+
+def test_text_after_grade_is_clean(tmp_path):
+    """Top-level text goes on after the grain, so fully covered text pixels are exactly the text colour."""
+    tl = _text_tl(tmp_path, {"text": "IIII", "size": 0.5, "color": [1, 0, 0]}, grain=0.05)
+    f = Renderer(tl, CPUBackend()).frame(5)
+    red = (f[..., 0] == 255) & (f[..., 1] == 0) & (f[..., 2] == 0)
+    assert red.sum() > 500
+    tl.shots[0].layers[1].graded = True                               # under the grade: grain on the letters too
+    f2 = Renderer(tl, CPUBackend()).frame(5)
+    assert ((f2[..., 0] == 255) & (f2[..., 1] == 0) & (f2[..., 2] == 0)).sum() < red.sum() // 2
+
+
+def test_text_layers_stroke_shadow_backing(tmp_path):
+    from gcframer.render import rasterize_text
+    tl = _text_tl(tmp_path, {"text": "Ab\nCd", "size": 0.2, "position": [0.5, 0.5], "anchor": [0.5, 0.5],
+                             "stroke": {"width": 0.02}, "shadow": {"offset": [0.02, 0.02], "blur": 0.01},
+                             "backing": {"opacity": 0.5, "padding": [0.05, 0.05], "softness": 0.0}})
+    L = tl.shots[0].layers[1]
+    M, ox, oy = rasterize_text(L, 320, 180)
+    assert all(M[..., k].max() > 0.9 for k in (0, 2, 3)) and M[..., 1].max() > 0.3
+    assert M[..., 2].sum() > M[..., 3].sum() * 1.3                    # the outline is wider than the fill
+    f = Renderer(tl, CPUBackend()).frame(5)
+    assert f[90, 160].max() != 100 and abs(int(f[5, 5, 0]) - 100) <= 1   # drawn in the middle, nothing in the corner
+    cx, cy = 160 + ox + M.shape[1] / 2, 90 + oy + M.shape[0] / 2
+    assert abs(cx - 160) < 25 and abs(cy - 90) < 25                    # centred on its anchor
+
+
+def test_text_errors_and_check(tmp_path, capsys):
+    from gcframer.cli import main
+    with pytest.raises(ValueError):
+        _text_tl(tmp_path, {"size": 0.1})
+    with pytest.raises(ValueError):
+        _text_tl(tmp_path, {"text": "x", "align": "middle"})
+    import yaml
+    _solid(tmp_path / "grey.png", (100, 100, 100))
+    p = tmp_path / "t.yaml"
+    p.write_text(yaml.safe_dump({"shots": [{"id": "a", "duration": 1, "layers": [
+        {"type": "image", "src": "grey.png"}, {"type": "text", "text": "x", "font": "no_such_font.ttf"}]}]}))
+    with pytest.raises(SystemExit):
+        main(["check", str(p)])
+    assert "no_such_font.ttf" in capsys.readouterr().out
+
+
+@needs_gpu
+def test_gpu_text_matches_cpu(tmp_path):
+    for pos in ([0.5, 0.5], {"keys": [[0, [0.3, 0.4]], [2, [0.7, 0.6]]], "ease": "linear"}):   # still, then moving (sub-pixel)
+        tl = _text_tl(tmp_path, {"text": "Text\nlayer", "size": 0.12, "position": pos, "stroke": {"width": 0.004},
+                                 "shadow": {"blur": 0.01}, "backing": {"opacity": 0.4}, "fade": 0.3}, grain=0.02, size=(640, 360))
+        rc, rg = Renderer(tl, CPUBackend()), Renderer(tl, GPU)
+        for g in (2, 7, 13):
+            p = psnr(rc.frame(g), rg.frame(g))
+            assert p > 45, f"frame {g}: PSNR {p:.1f} dB"
+
+
+# ---------------------------------------------------------------- video
+import shutil
+
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
+
+
+def _col(i):
+    return ((i * 37) % 256, (i * 91 + 40) % 256, (i * 13 + 200) % 256)
+
+
+def _clip(path, n=60, fps=30, size=(64, 36), alpha=False):
+    """A lossless clip whose frame i is the solid colour _col(i) (with alpha 128 if asked)."""
+    w, h = size
+    c = 4 if alpha else 3
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba" if alpha else "rgb24",
+                          "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-c:v", "ffv1", "-pix_fmt", "bgra" if alpha else "bgr0",
+                          str(path)], stdin=subprocess.PIPE)
+    for i in range(n):
+        p.stdin.write(np.full((h, w, c), _col(i) + ((128,) if alpha else ()), np.uint8).tobytes())
+    p.stdin.close()
+    assert p.wait() == 0
+
+
+@needs_ffmpeg
+def test_video_reader_frame_exact(tmp_path):
+    from gcframer.video import VideoReader
+    _clip(tmp_path / "c.mkv")
+    r = VideoReader(str(tmp_path / "c.mkv"))
+    assert (r.fps, r.count, r.shape) == (30.0, 60, (36, 64, 3))
+    for i in list(range(0, 60, 7)) + [5, 4, 59, 80, 0, 33]:          # forward, backwards, past the end
+        assert tuple(r.frame(i)[0, 0]) == _col(min(i, 59)), i
+    r.close()
+
+
+def _video_tl(tmp_path, layer, fps=15, duration=3, bg=None):
+    layers = ([{"type": "image", "src": "bg.png"}] if bg else []) + [dict(type="image", src="c.mkv", interp="linear", **layer)]
+    return Timeline({"width": 64, "height": 36, "fps": fps, "grade": {"grain": 0},
+                     "shots": [{"id": "a", "duration": duration, "layers": layers}]}, str(tmp_path))
+
+
+@needs_ffmpeg
+def test_video_layer_timing(tmp_path):
+    _clip(tmp_path / "c.mkv")
+    cases = [({}, lambda g: min(2 * g, 59)),                                  # 30 fps clip on a 15 fps timeline, held
+             ({"video_start": 1.0}, lambda g: min(30 + 2 * g, 59)),
+             ({"speed": 0.5}, lambda g: min(g, 59)),
+             ({"loop": True}, lambda g: (2 * g) % 60)]
+    for opts, want in cases:
+        r = Renderer(_video_tl(tmp_path, opts), CPUBackend())
+        for g in (0, 7, 29, 31, 44):
+            assert tuple(r.frame(g)[18, 32]) == _col(want(g)), (opts, g)
+        r.close()
+
+
+@needs_ffmpeg
+def test_video_alpha_composites(tmp_path):
+    _solid(tmp_path / "bg.png", (255, 0, 0))
+    _clip(tmp_path / "c.mkv", alpha=True)
+    r = Renderer(_video_tl(tmp_path, {}, bg=True), CPUBackend())
+    assert r._reader(r.tl.shots[0].layers[1]).channels == 4
+    got = r.frame(0)[18, 32].astype(int)
+    a = 128 / 255
+    want = np.array(_col(0)) * a + np.array([255, 0, 0]) * (1 - a)
+    assert np.abs(got - want).max() <= 2
+    r.close()
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name,args", [("a.mov", ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]),
+                                       ("a.webm", ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"])])
+def test_video_alpha_codecs(tmp_path, name, args):
+    """ProRes 4444 and VP9 WebM keep their alpha (VP9 alpha needs the libvpx decoder)."""
+    from gcframer.video import VideoReader
+    if subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x3080C0@0.5:s=64x36:r=30:d=1,format=rgba",
+                       *args, str(tmp_path / name)]).returncode != 0:
+        pytest.skip(f"ffmpeg cannot encode {name}")
+    r = VideoReader(str(tmp_path / name))
+    px = r.frame(5)[18, 32].astype(int)
+    assert r.channels == 4 and abs(px[3] - 128) <= 3 and np.abs(px[:3] - [48, 128, 192]).max() <= 4
+    r.close()
+
+
+@needs_ffmpeg
+def test_sequence_speed_and_loop(tmp_path):
+    import cv2
+    (tmp_path / "s").mkdir()
+    for i in range(10):
+        cv2.imwrite(str(tmp_path / "s" / f"{i:03d}.png"), np.full((36, 64, 3), _col(i)[::-1], np.uint8))
+    d = {"width": 64, "height": 36, "fps": 10, "grade": {"grain": 0}, "shots": [{"id": "a", "duration": 3, "layers": [
+        {"type": "image", "src": "s/*.png", "loop": True, "speed": 2, "interp": "linear"}]}]}
+    r = Renderer(Timeline(d, str(tmp_path)), CPUBackend())
+    for g in range(30):
+        assert tuple(r.frame(g)[18, 32]) == _col((2 * g) % 10), g
+
+
+@needs_gpu
+@needs_ffmpeg
+def test_gpu_video_matches_cpu(tmp_path):
+    _clip(tmp_path / "c.mkv", size=(320, 180))
+    d = {"width": 640, "height": 360, "fps": 24, "grade": {"grain": 0.02}, "shots": [{"id": "a", "duration": 2,
+         "move": {"zoom": [1.0, 1.2], "pan": [[-0.5, 0], [0.5, 0]]}, "layers": [{"type": "image", "src": "c.mkv"}]}]}
+    rc, rg = Renderer(Timeline(d, str(tmp_path)), CPUBackend()), Renderer(Timeline(d, str(tmp_path)), GPU)
+    for g in (0, 11, 30, 47):
+        assert psnr(rc.frame(g), rg.frame(g)) > 45, g
+    rc.close(); rg.close()
+
+
+@needs_ffmpeg
+def test_check_reports_unreadable_video(tmp_path, capsys):
+    from gcframer.cli import main
+    import yaml
+    (tmp_path / "bad.mp4").write_bytes(b"not a video")
+    p = tmp_path / "t.yaml"
+    p.write_text(yaml.safe_dump({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "bad.mp4"}]}]}))
+    with pytest.raises(SystemExit):
+        main(["check", str(p)])
+    assert "unreadable" in capsys.readouterr().out
