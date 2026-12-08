@@ -7,6 +7,8 @@ layer is rendered as its own still: the plate (opaque) and overlays (transparent
 held out). Empties marked as fire or embers are projected into each shot's still, so gcframer can put animated
 fire and rising embers exactly there. Camera moves, fire, embers, light flicker, captions, crossfades, grading
 and encoding are then done by gcframer, which runs as a separate program (pip install gcframer).
+
+With Source set to Sequencer, the Video Sequence Editor's edit becomes the timeline instead (see vse.py).
 """
 import json
 import os
@@ -21,6 +23,8 @@ from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorPro
                        StringProperty)
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
+
+from . import vse
 
 # camera move presets: zoom (start, end), pan start (x, y), pan end (x, y); pan is -1..1 of the room the zoom
 # leaves (x: -1 shows the left edge, y: -1 the top)
@@ -95,7 +99,17 @@ class GCF_EffectSettings(bpy.types.PropertyGroup):
                                      soft_max=3.0)
 
 
+class GCF_StripSettings(bpy.types.PropertyGroup):
+    """Stored on each sequencer strip; used on sound strips."""
+    role: EnumProperty(name="Audio Role", default="NONE", items=[
+        ("NONE", "Normal", "Mixed as it is"), ("VOICE", "Voice", "Narration or dialogue: ducked tracks dip under it"),
+        ("DUCK", "Duck", "Music or ambience: dips while a voice track sounds")])
+
+
 class GCF_SceneSettings(bpy.types.PropertyGroup):
+    source: EnumProperty(name="Source", default="MARKERS", items=[
+        ("MARKERS", "Markers", "Shots from timeline markers and their cameras; one still per shot"),
+        ("SEQUENCER", "Sequencer", "The Video Sequence Editor's edit: strips, transforms, crossfades, text, sound")])
     output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", options=REL, default="//gcframer/")
     video_name: StringProperty(name="Video File", default="video.mp4")
     width: IntProperty(name="Width", default=1920, min=16, step=2)
@@ -238,9 +252,23 @@ def _fps(scene):
     return round(fps), abs(fps - round(fps)) > 1e-3
 
 
-def build_timeline(scene, shots=None):
-    """The gcframer timeline (a dict) for the scene. Sets the frame and camera per shot, then restores them."""
+def _grade(g):
+    return {"saturation": g.saturation, "grain": g.grain, "grain_scale": g.grain_scale}
+
+
+def build_timeline(scene, shots=None, report=print):
+    """The gcframer timeline (a dict) for the scene, from its markers or its sequencer."""
     g = scene.gcframer
+    if g.source == "SEQUENCER":
+        conv = vse.Converter(scene, output_dir(scene), report)
+        tl = conv.build(g.width - g.width % 2, g.height - g.height % 2, _grade(g))
+        if g.audio:
+            tl["audio"] = tl.get("audio", []) + [{"src": os.path.abspath(bpy.path.abspath(g.audio))}]
+        for w in conv.warnings:
+            report(f"gcframer: {w}")
+        build_timeline.warnings = conv.warnings
+        return tl
+    build_timeline.warnings = []
     out = output_dir(scene)
     shots = shots or collect_shots(scene)
     roles = layer_roles(scene)
@@ -303,25 +331,67 @@ def build_timeline(scene, shots=None):
     if g.fade_out > 0:
         tl_shots[-1]["fade_out"] = g.fade_out
     tl = {"width": g.width - g.width % 2, "height": g.height - g.height % 2, "fps": fps,
-          "grade": {"saturation": g.saturation, "grain": g.grain, "grain_scale": g.grain_scale}, "shots": tl_shots}
+          "grade": _grade(g), "shots": tl_shots}
     if g.audio:
         tl["audio"] = os.path.abspath(bpy.path.abspath(g.audio))
     return tl
 
 
-def write_timeline(scene):
+def write_timeline(scene, report=print):
     out = output_dir(scene)
     os.makedirs(out, exist_ok=True)
     path = os.path.join(out, "timeline.json")
     with open(path, "w") as f:
-        json.dump(build_timeline(scene), f, indent=1)
+        json.dump(build_timeline(scene, report=report), f, indent=1)
     return path
 
 
-def render_stills(context, report=print):
-    """Render every shot's still, one PNG per view layer. Returns the number rendered."""
+def _warn_summary(op):
+    w = getattr(build_timeline, "warnings", [])
+    if w:
+        op.report({"WARNING"}, f"gcframer: {w[0]}" + (f" (+{len(w) - 1} more in the console)" if len(w) > 1 else ""))
+
+
+def render_scene_strips(context, report=print):
+    """Sequencer source: a still of each scene strip's scene, at the strip's first frame. Returns the number."""
     scene = context.scene
     g = scene.gcframer
+    out = output_dir(scene)
+    os.makedirs(os.path.join(out, "stills"), exist_ok=True)
+    jobs = [s for s in vse.scene_strips(scene)
+            if not (g.skip_existing and os.path.exists(vse.scene_still_path(out, s)))]
+    wm = context.window_manager
+    wm.progress_begin(0, max(len(jobs), 1))
+    try:
+        for k, s in enumerate(jobs):
+            sc = s.scene
+            r, im = sc.render, sc.render.image_settings
+            keep = sc.camera, sc.frame_current, r.filepath, im.file_format, im.color_mode, im.color_depth
+            try:
+                if getattr(s, "scene_camera", None) is not None:
+                    sc.camera = s.scene_camera
+                start = max(s.frame_final_start, scene.frame_start)
+                sc.frame_set(int(sc.frame_start + start - s.frame_start))
+                im.file_format, im.color_mode, im.color_depth = "PNG", "RGBA", "16"
+                r.filepath = vse.scene_still_path(out, s)
+                report(f"gcframer: scene strip {k + 1}/{len(jobs)}: {s.name} ({sc.name}, frame {sc.frame_current})")
+                bpy.ops.render.render(write_still=True, scene=sc.name)
+            finally:
+                sc.camera = keep[0]
+                sc.frame_set(keep[1])
+                r.filepath, im.file_format, im.color_mode, im.color_depth = keep[2:]
+            wm.progress_update(k + 1)
+    finally:
+        wm.progress_end()
+    return len(jobs)
+
+
+def render_stills(context, report=print):
+    """Render every shot's still, one PNG per view layer (Sequencer source: the scene strips). Returns the number."""
+    scene = context.scene
+    g = scene.gcframer
+    if g.source == "SEQUENCER":
+        return render_scene_strips(context, report)
     out = output_dir(scene)
     shots, roles = collect_shots(scene), layer_roles(scene)
     os.makedirs(os.path.join(out, "stills"), exist_ok=True)
@@ -385,6 +455,7 @@ class GCF_OT_write_timeline(bpy.types.Operator):
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
         self.report({"INFO"}, f"gcframer: wrote {path}")
+        _warn_summary(self)
         return {"FINISHED"}
 
 
@@ -417,6 +488,7 @@ class _RunGcframer:
             return {"CANCELLED"}
         try:
             tl = write_timeline(context.scene)
+            _warn_summary(self)
             cmd, self.out = self.command(context, tl, output_dir(context.scene))
             cmd = gcframer_command(context) + cmd
         except RuntimeError as e:
@@ -596,6 +668,7 @@ class GCF_PT_main(bpy.types.Panel):
         g = context.scene.gcframer
         lay = self.layout
         lay.use_property_split = True
+        lay.prop(g, "source")
         lay.prop(g, "output_dir")
         col = lay.column(align=True)
         col.prop(g, "width")
@@ -610,7 +683,8 @@ class GCF_PT_main(bpy.types.Panel):
             row.progress(factor=f, text=f"{JOB['label']}: {JOB['done']}/{JOB['total']}  {JOB['fps']:.0f} fps")
             row.operator("gcframer.cancel", text="", icon="X")
         row = lay.row(align=True)
-        row.operator("gcframer.render_stills", icon="RENDER_STILL")
+        row.operator("gcframer.render_stills", icon="RENDER_STILL",
+                     text="Render Scene Strips" if g.source == "SEQUENCER" else "Render Stills")
         row.prop(g, "skip_existing", text="Keep Existing")
         row = lay.row(align=True)
         row.operator("gcframer.preview_sheet", icon="IMAGE_DATA")
@@ -622,6 +696,10 @@ class GCF_PT_shots(bpy.types.Panel):
     bl_label = "Shots"
     bl_parent_id = "GCF_PT_main"
     bl_space_type, bl_region_type, bl_context = "PROPERTIES", "WINDOW", "output"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcframer.source == "MARKERS"
 
     def draw(self, context):
         scene, g = context.scene, context.scene.gcframer
@@ -708,14 +786,39 @@ class GCF_PT_effect(bpy.types.Panel):
         col.prop(e, "ember_color")
 
 
+class GCF_PT_strip(bpy.types.Panel):
+    bl_label = "gcframer"
+    bl_space_type, bl_region_type, bl_category = "SEQUENCE_EDITOR", "UI", "Strip"
+
+    @staticmethod
+    def _strip(context):
+        s = getattr(context, "active_strip", None) or getattr(context, "active_sequence_strip", None)
+        if s is None:          # Blender 5: the sequencer shows the workspace's sequencer scene
+            sc = getattr(context.workspace, "sequencer_scene", None) or context.scene
+            ed = sc.sequence_editor if sc else None
+            s = ed.active_strip if ed else None
+        return s
+
+    @classmethod
+    def poll(cls, context):
+        s = cls._strip(context)
+        return s is not None and s.type == "SOUND"
+
+    def draw(self, context):
+        self.layout.use_property_split = True
+        self.layout.prop(self._strip(context).gcframer, "role")
+
+
 def _menu_add(self, context):
     self.layout.operator("gcframer.add_effect", icon="LIGHT_POINT")
 
 
-CLASSES = (GCF_ShotSettings, GCF_LayerSettings, GCF_EffectSettings, GCF_SceneSettings, GCF_Preferences,
+CLASSES = (GCF_ShotSettings, GCF_LayerSettings, GCF_EffectSettings, GCF_StripSettings, GCF_SceneSettings,
+           GCF_Preferences,
            GCF_OT_render_stills, GCF_OT_write_timeline, GCF_OT_render_video, GCF_OT_preview_sheet, GCF_OT_cancel,
            GCF_OT_check_install, GCF_OT_add_effect, GCF_UL_shots, GCF_PT_main, GCF_PT_shots, GCF_PT_layers,
-           GCF_PT_effect)
+           GCF_PT_effect, GCF_PT_strip)
+STRIP = getattr(bpy.types, "Strip", None) or bpy.types.Sequence        # renamed in Blender 4.4
 
 
 def register():
@@ -725,6 +828,7 @@ def register():
     bpy.types.ViewLayer.gcframer = PointerProperty(type=GCF_LayerSettings)
     bpy.types.Object.gcframer = PointerProperty(type=GCF_EffectSettings)
     bpy.types.Scene.gcframer = PointerProperty(type=GCF_SceneSettings)
+    STRIP.gcframer = PointerProperty(type=GCF_StripSettings)
     bpy.types.VIEW3D_MT_add.append(_menu_add)
 
 
@@ -733,7 +837,7 @@ def unregister():
         JOB["proc"].terminate()
         JOB["proc"] = None
     bpy.types.VIEW3D_MT_add.remove(_menu_add)
-    for t in (bpy.types.TimelineMarker, bpy.types.ViewLayer, bpy.types.Object, bpy.types.Scene):
+    for t in (bpy.types.TimelineMarker, bpy.types.ViewLayer, bpy.types.Object, bpy.types.Scene, STRIP):
         del t.gcframer
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

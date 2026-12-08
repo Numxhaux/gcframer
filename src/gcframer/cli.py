@@ -7,7 +7,8 @@
 
 On the GPU backend, render encodes with NVENC straight from GPU memory when PyNvVideoCodec is installed
 (--no-gpu-encode: copy frames to the host and encode through ffmpeg instead). Video layers decode with ffmpeg
-on the CPU by default; --video-decode nvdec uses the GPU's decoder.
+on the CPU by default; --video-decode nvdec uses the GPU's decoder. The timeline's audio tracks are mixed by
+ffmpeg first (see audio.py) and follow the rendered shots, in sync.
 """
 from __future__ import annotations
 
@@ -15,12 +16,14 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 
 import cv2
 import numpy as np
 
 from . import __version__
+from .audio import prepare as prepare_audio
 from .backends import get_backend
 from .encode import Encoder, GPUEncoder, gpu_encoder_available
 from .video import probe
@@ -53,21 +56,32 @@ def cmd_render(a):
     be = get_backend(a.backend)
     r = _renderer(a, tl, be)
     ranges = _frame_range(tl, a.shots, a.frames)
-    audio = tl.audio if (tl.audio and not a.no_audio and len(ranges) == 1) else None
-    offset = ranges[0][0] / tl.fps
+    with tempfile.TemporaryDirectory(prefix="gcframer-") as work:
+        audio, offset = (None, 0.0) if a.no_audio else prepare_audio(tl, ranges, work)
+        _render(a, tl, be, r, ranges, audio, offset)
+
+
+def _render(a, tl, be, r, ranges, audio, offset):
     direct = (be.name == "gpu" and a.codec in ("auto", "nvenc") and not a.no_gpu_encode and r.overlay is None
               and tl.width % 2 == 0 and tl.height % 2 == 0 and gpu_encoder_available())
+    n = sum(b - s for s, b in ranges)
+    dur = n / tl.fps
     if direct:
-        enc = GPUEncoder(a.output, tl.width, tl.height, tl.fps, a.quality, audio, offset)
+        try:
+            enc = GPUEncoder(a.output, tl.width, tl.height, tl.fps, a.quality, audio, offset, duration=dur)
+        except Exception as e:                       # e.g. a size NVENC refuses: encode through ffmpeg instead
+            print(f"gcframer: encoding from GPU memory failed ({str(e).strip().splitlines()[0]}); "
+                  "using ffmpeg's encoder", flush=True)
+            direct = False
+    if direct:
 
         def write(g):
             enc.write_gpu(r.frame_gpu(g))
     else:
-        enc = Encoder(a.output, tl.width, tl.height, tl.fps, a.codec, a.quality, audio, offset)
+        enc = Encoder(a.output, tl.width, tl.height, tl.fps, a.codec, a.quality, audio, offset, duration=dur)
 
         def write(g):
             enc.write(r.frame(g, copy=False))        # the writer queue (8) is shorter than the GPU's buffer ring (16)
-    n = sum(b - s for s, b in ranges)
     print(f"gcframer {__version__}: {n} frames, {tl.width}x{tl.height}@{tl.fps}, backend {be.name}, codec {enc.codec}", flush=True)
     t0, done = time.time(), 0
     try:
@@ -151,6 +165,9 @@ def cmd_check(a):
                     missing.append(f"font {L.font}")
     for s in tl.shots:
         walk(s.layers)
+    for t in tl.audio_tracks:
+        if not os.path.exists(t.src) and t.src not in missing:
+            missing.append(t.src)
     print(f"{len(tl.shots)} shots, {tl.duration:.2f} s, {tl.frame_count} frames at {tl.width}x{tl.height}@{tl.fps}")
     if missing:
         print("missing or unusable files:\n  " + "\n  ".join(missing))

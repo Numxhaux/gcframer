@@ -30,6 +30,12 @@ def has_encoder(name: str) -> bool:
     return r.returncode == 0
 
 
+def _audio_end(duration):
+    """Stop at the video's length (the audio is padded to reach it). -shortest would do, but with a raw H.264
+    input (no timestamps, the GPU path) ffmpeg 7 drops the audio stream altogether."""
+    return ["-t", f"{duration:.6f}"] if duration else ["-shortest"]
+
+
 BT709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
 
 
@@ -48,7 +54,8 @@ def codec_args(codec: str, quality: int | None):
 
 class Encoder:
     def __init__(self, path: str, width: int, height: int, fps: int, codec: str = "auto", quality: int | None = None,
-                 audio: str | None = None, audio_offset: float = 0.0, queue_size: int = 8):
+                 audio: str | None = None, audio_offset: float = 0.0, queue_size: int = 8,
+                 duration: float | None = None):
         self.codec, cargs = codec_args(codec, quality)
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
                "-r", str(fps), "-i", "-"]
@@ -58,7 +65,7 @@ class Encoder:
             cmd += ["-i", audio]
         cmd += cargs + ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"] + BT709_TAGS
         if audio:
-            cmd += ["-c:a", "aac", "-b:a", "320k", "-shortest"]
+            cmd += ["-af", "apad", "-c:a", "aac", "-b:a", "320k"] + _audio_end(duration)
         cmd += ["-movflags", "+faststart", path]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         self.q: queue.Queue = queue.Queue(queue_size)
@@ -141,7 +148,7 @@ class GPUEncoder:
     codec = "nvenc, from GPU memory"
 
     def __init__(self, path: str, width: int, height: int, fps: int, quality: int | None = None,
-                 audio: str | None = None, audio_offset: float = 0.0):
+                 audio: str | None = None, audio_offset: float = 0.0, duration: float | None = None):
         import cupy as cp
         import PyNvVideoCodec as nvc
         if width % 2 or height % 2:
@@ -171,7 +178,7 @@ class GPUEncoder:
         cmd += ["-map", "0:v:0", "-c:v", "copy", "-bsf:v",
                 "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"]
         if audio:
-            cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "320k", "-shortest"]
+            cmd += ["-map", "1:a:0", "-af", "apad", "-c:a", "aac", "-b:a", "320k"] + _audio_end(duration)
         cmd += ["-movflags", "+faststart", path]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         self.t = threading.Thread(target=self._run, daemon=True)

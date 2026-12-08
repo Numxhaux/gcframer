@@ -513,3 +513,126 @@ def test_cli_render_uses_gpu_encoder(tmp_path, capsys):
     main(["render", os.path.join(DEMO, "timeline.yaml"), "-o", str(tmp_path / "c.mp4"), "--frames", "0:24", "--backend", "gpu", "-q"])
     out = capsys.readouterr().out
     assert "from GPU memory" in out and "24 frames" in out
+
+
+# ------------------------------------------------------------------------------------------------ audio
+
+def _tone(path, freq, seconds):
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000",
+                    "-t", str(seconds), "-ac", "2", str(path)], check=True)
+
+
+def _pcm(path):
+    raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", "48000", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.float32)
+
+
+def _band(x, freq, t0, t1, rate=48000):
+    """Amplitude of one frequency in [t0, t1) seconds."""
+    seg = x[int(t0 * rate):int(t1 * rate)]
+    spec = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+    k = int(round(freq * len(seg) / rate))
+    return spec[k - 2:k + 3].max() / (len(seg) / 4)
+
+
+def _audio_tl(tmp_path, audio, shots=None):
+    from gcframer.timeline import Timeline
+    _solid(tmp_path / "grey.png", (100, 100, 100))
+    shots = shots or [{"id": "a", "duration": 4, "layers": [{"type": "image", "src": "grey.png"}]}]
+    return Timeline({"fps": 24, "width": 64, "height": 36, "audio": audio, "shots": shots}, str(tmp_path))
+
+
+def test_audio_tracks_parse(tmp_path):
+    _tone(tmp_path / "a.wav", 440, 2)
+    shots = [{"id": "a", "duration": 2, "layers": [{"type": "image", "src": "grey.png"}]},
+             {"id": "b", "duration": 2, "audio": [{"src": "a.wav", "start": 0.5, "volume": 0.5}],
+              "layers": [{"type": "image", "src": "grey.png"}]}]
+    tl = _audio_tl(tmp_path, [{"src": "a.wav", "voice": True}, {"src": "a.wav", "duck": True, "loop": True}], shots)
+    assert [round(t.start, 3) for t in tl.audio_tracks] == [0, 0, 2.5]
+    assert tl.audio_tracks[1].duck["ratio"] == 8 and tl.audio_tracks[2].volume == 0.5
+    assert _audio_tl(tmp_path, "a.wav").audio_tracks[0].plain
+    for bad in ({"src": "a.wav", "gain": 2}, {"src": "a.wav", "voice": True, "duck": True}, {"volume": 1}):
+        with pytest.raises(ValueError):
+            _audio_tl(tmp_path, [bad])
+    with pytest.raises(ValueError, match="only for video"):
+        _audio_tl(tmp_path, None, [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "grey.png", "audio": True}]}])
+
+
+def test_audio_mix_delay_volume_and_ducking(tmp_path):
+    from gcframer.audio import prepare
+    _tone(tmp_path / "music.wav", 300, 6)
+    _tone(tmp_path / "voice.wav", 1000, 1)
+    tl = _audio_tl(tmp_path, [{"src": "music.wav", "duck": True, "volume": [[0, 0.0], [1, 1.0]]},
+                              {"src": "voice.wav", "start": 2.0, "voice": True}])
+    path, off = prepare(tl, [(0, tl.frame_count)], str(tmp_path))
+    x = _pcm(path)
+    assert off == 0 and abs(len(x) / 48000 - 4.0) < 0.01                # padded/trimmed to the timeline
+    m = [_band(x, 300, t, t + 0.25) for t in (0.0, 1.5, 2.4, 3.6)]       # music: ramps up, ducks under the voice
+    v = [_band(x, 1000, t, t + 0.25) for t in (1.5, 2.4)]
+    assert m[0] < 0.3 * m[1], m
+    assert m[2] < 0.5 * m[1] and m[3] > 0.8 * m[1], m
+    assert v[0] < 0.002 and v[1] > 0.1, v                                 # the voice starts at 2 s (tone peak 0.125)
+
+
+def test_audio_ranges_joined(tmp_path):
+    from gcframer.audio import prepare
+    _tone(tmp_path / "a.wav", 440, 1)
+    _tone(tmp_path / "b.wav", 880, 1)
+    shots = [{"id": s, "duration": 1, "layers": [{"type": "image", "src": "grey.png"}]} for s in "abc"]
+    tl = _audio_tl(tmp_path, [{"src": "a.wav"}, {"src": "b.wav", "start": 2}], shots)
+    path, _ = prepare(tl, [tl.frames_of(0), tl.frames_of(2)], str(tmp_path))    # shots a and c only
+    x = _pcm(path)
+    assert abs(len(x) / 48000 - 2.0) < 0.01
+    assert _band(x, 440, 0.2, 0.8) > 0.1 and _band(x, 880, 1.2, 1.8) > 0.1 and _band(x, 440, 1.2, 1.8) < 0.002
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+def test_render_keeps_audio_for_several_shots(tmp_path, backend):
+    if backend == "gpu" and GPU is None:
+        pytest.skip("no GPU")
+    import yaml
+    from gcframer.cli import main
+    _tone(tmp_path / "a.wav", 440, 1)          # shorter than the video: must not cut it
+    _solid(tmp_path / "grey.png", (100, 100, 100))
+    shots = [{"id": s, "duration": 1, "layers": [{"type": "image", "src": "grey.png"}]} for s in "abc"]
+    p = tmp_path / "t.yaml"
+    size = (64, 36) if backend == "cpu" else (320, 180)                   # NVENC refuses very small frames
+    p.write_text(yaml.safe_dump({"fps": 24, "width": size[0], "height": size[1], "audio": "a.wav", "shots": shots}))
+    out = tmp_path / "o.mp4"
+    main(["render", str(p), "-o", str(out), "--shots", "a,c", "--backend", backend, "-q"]
+         + (["--codec", "x264"] if backend == "cpu" else []))        # gpu: NVENC straight from GPU memory
+    info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0",
+                           str(out)], capture_output=True, text=True).stdout.split()
+    kinds = {k.split(",")[0]: float(k.split(",")[1]) for k in info}
+    assert set(kinds) == {"video", "audio"} and abs(kinds["video"] - 2.0) < 0.05 and abs(kinds["audio"] - 2.0) < 0.1, kinds
+
+
+def test_video_layer_audio(tmp_path):
+    from gcframer.audio import prepare
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=24:duration=3",
+                    "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000:duration=3", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(tmp_path / "clip.mp4")], check=True)
+    shots = [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "grey.png"}]},
+             {"id": "b", "duration": 1.5, "layers": [{"type": "image", "src": "clip.mp4", "video_start": 1.0,
+                                                      "audio": {"volume": 0.5, "fade_out": 0.1}}]}]
+    tl = _audio_tl(tmp_path, None, shots)
+    t = tl.audio_tracks[0]
+    assert (t.start, t.offset, t.duration, t.volume) == (1.0, 1.0, 1.5, 0.5)
+    x = _pcm(prepare(tl, [(0, tl.frame_count)], str(tmp_path))[0])
+    assert _band(x, 600, 0.2, 0.8) < 0.002 and _band(x, 600, 1.3, 2.0) > 0.03   # the clip's sound from shot b on
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+def test_move_offset_and_transparent_border(tmp_path, backend):
+    if backend == "gpu" and GPU is None:
+        pytest.skip("no GPU")
+    from gcframer.timeline import Timeline
+    _solid(tmp_path / "red.png", (255, 0, 0), (64, 36))
+    _solid(tmp_path / "blue.png", (0, 0, 255), (64, 36))
+    tl = Timeline({"fps": 24, "width": 64, "height": 36, "shots": [{"id": "a", "duration": 1, "layers": [
+        {"type": "image", "src": "blue.png"},
+        {"type": "image", "src": "red.png", "border": "constant", "interp": "linear",
+         "move": {"offset": [[0.5, 0], [0.5, 0]]}}]}]}, str(tmp_path))
+    f = Renderer(tl, get_backend(backend)).frame(0)
+    assert (f[18, 8] == [0, 0, 255]).all() and (f[18, 56] == [255, 0, 0]).all()   # shifted right; blue shows left

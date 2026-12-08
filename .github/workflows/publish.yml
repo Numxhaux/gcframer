@@ -22,5 +22,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=$(python -c "import tomllib; print(tomllib.load(open('blender/blender_manifest.toml', 'rb'))['version'])")
-          (cd blender && zip -X ../gcframer-blender-$v.zip blender_manifest.toml __init__.py LICENSE)
+          (cd blender && zip -X ../gcframer-blender-$v.zip blender_manifest.toml LICENSE *.py)
           gh release upload "${{ github.event.release.tag_name }}" gcframer-blender-$v.zip

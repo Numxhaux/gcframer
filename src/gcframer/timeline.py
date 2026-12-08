@@ -71,24 +71,44 @@ class Move:
     zoom: tuple = (1.0, 1.0)
     pan: tuple = ((0.0, 0.0), (0.0, 0.0))   # fractions of the spare room, -1..1
     ease: float = 0.0                        # 0 = linear, 1 = full smoothstep
+    offset: tuple = ((0.0, 0.0), (0.0, 0.0))  # screen-space shift, fractions of the frame width / height (y down)
 
     @classmethod
     def parse(cls, d: dict | None):
         if not d:
             return cls()
+
+        def pair(v, what):
+            v = np.asarray(v, float)
+            if v.shape == (2,):
+                v = np.stack([v, v])
+            if v.shape != (2, 2):
+                raise ValueError(f"move {what} must be [x, y] or [[x0, y0], [x1, y1]]")
+            return (tuple(v[0]), tuple(v[1]))
         z = d.get("zoom", 1.0)
         z = (float(z), float(z)) if np.isscalar(z) else (float(z[0]), float(z[1]))
-        p = d.get("pan", [[0, 0], [0, 0]])
-        p = ((float(p[0][0]), float(p[0][1])), (float(p[1][0]), float(p[1][1])))
-        return cls(z, p, float(d.get("ease", 0.0)))
+        return cls(z, pair(d.get("pan", [0, 0]), "pan"), float(d.get("ease", 0.0)),
+                   pair(d.get("offset", [0, 0]), "offset"))
+
+    def _u(self, u):
+        u = float(np.clip(u, 0, 1))
+        return (1 - self.ease) * u + self.ease * float(smoothstep(u))
 
     def at(self, u: float):
-        u = float(np.clip(u, 0, 1))
-        u = (1 - self.ease) * u + self.ease * float(smoothstep(u))
+        u = self._u(u)
         z = self.zoom[0] + (self.zoom[1] - self.zoom[0]) * u
         px = self.pan[0][0] + (self.pan[1][0] - self.pan[0][0]) * u
         py = self.pan[0][1] + (self.pan[1][1] - self.pan[0][1]) * u
         return z, px, py
+
+    def offset_at(self, u: float):
+        u = self._u(u)
+        o0, o1 = self.offset
+        return o0[0] + (o1[0] - o0[0]) * u, o0[1] + (o1[1] - o0[1]) * u
+
+    @property
+    def shifted(self):
+        return any(v != 0 for p in self.offset for v in p)
 
 
 @dataclass
@@ -170,6 +190,18 @@ class ImageLayer(Layer):
         self.has_lift = lf is not None
         self.gain = _anim(d, "gain", 1.0)
         self.flicker = Flicker.parse(d.get("flicker"))
+        a = d.get("audio", False)               # a video's own sound: true, a volume, or a track dict without src
+        if a is not False and a is not None:
+            if not self.video:
+                raise ValueError(f"layer {self.name or src!r}: audio is only for video layers")
+            if self.speed != 1.0:
+                raise ValueError(f"layer {self.name or src!r}: audio needs speed 1")
+            a = {} if a is True else {"volume": a} if isinstance(a, (int, float, list)) else dict(a)
+            if "src" in a:
+                raise ValueError(f"layer {self.name or src!r}: audio takes the video's own sound (no src)")
+            self.audio = a
+        else:
+            self.audio = None
 
 
 class SpriteLayer(Layer):
@@ -367,7 +399,8 @@ class Timeline:
         self.width = int(d.get("width", 1920))
         self.height = int(d.get("height", 1080))
         self.fps = int(d.get("fps", 24))
-        self.audio = os.path.join(base, d["audio"]) if d.get("audio") else None
+        a = d.get("audio")
+        self.audio = os.path.join(base, a) if isinstance(a, str) else None      # a single soundtrack file
         grade = Grade.parse(d.get("grade"))
         self.shots: list[Shot] = []
         t = 0.0
@@ -378,6 +411,28 @@ class Timeline:
         for a, b in zip(self.shots, self.shots[1:]):
             if b.start < a.end - 1e-6:
                 raise ValueError(f"shots {a.id!r} and {b.id!r} overlap")
+        self.audio_tracks = self._audio(d, base)
+
+    def _audio(self, d, base):
+        from .audio import AudioTrack
+        a = d.get("audio")
+        tracks = [AudioTrack.parse(x, base, 0.0, "audio") for x in (a if isinstance(a, list) else [a] if a else [])]
+        for s, sd in zip(self.shots, d["shots"]):
+            sa = sd.get("audio") or []
+            if not isinstance(sa, list):
+                raise ValueError(f"shot {s.id!r}: audio must be a list of tracks")
+            tracks += [AudioTrack.parse(x, base, s.start, f"shot {s.id!r} audio") for x in sa]
+
+            def walk(layers):
+                for L in layers:
+                    if isinstance(L, GroupLayer):
+                        walk(L.layers)
+                    elif isinstance(L, ImageLayer) and L.audio is not None:
+                        spec = {"offset": L.video_start, "loop": L.loop, **L.audio, "src": L.src}
+                        spec.setdefault("duration", s.duration)      # the clip's sound stops with its shot
+                        tracks.append(AudioTrack.parse(spec, "", s.start, f"shot {s.id!r} layer audio"))
+            walk(s.layers)
+        return tracks
 
     @classmethod
     def load(cls, path: str) -> "Timeline":

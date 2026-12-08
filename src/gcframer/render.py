@@ -303,7 +303,7 @@ class Renderer:
         if isinstance(L, ImageLayer):
             if L.fit != "cover":
                 return False
-            if L.border == "constant" and min((L.move or s.move).zoom) < 1:
+            if L.border == "constant" and (min((L.move or s.move).zoom) < 1 or (L.move or s.move).shifted):
                 return False                                # zoomed out with empty borders: the layer below shows
             if L.video:
                 return self._reader(L).channels == 3
@@ -327,8 +327,13 @@ class Renderer:
             if isinstance(L, ImageLayer):
                 path, img = self._source(L, lt)
                 h, w = img.shape[:2]
-                z, px, py = (L.move or s.move).at(u)
+                mv = L.move or s.move
+                z, px, py = mv.at(u)
                 M = plate_transform(w, h, W, H, z, px, py, L.fit)
+                if mv.shifted:
+                    ox, oy = mv.offset_at(u)
+                    M[0, 2] += ox * W
+                    M[1, 2] += oy * H
                 plates[id(L)] = (M, w, h)
                 if op > 0:
                     B = self._image(B, L, path, img, M, lt, t, op)
@@ -408,9 +413,23 @@ class Renderer:
             M[1, 2] += M[1, 1] * (k - 1) / 2
             M[0, 0] *= k
             M[1, 1] *= k
+        if L.border == "constant" and img.shape[2] == 3:    # outside an opaque image: transparent, not black
+            img = self._opaque_alpha(img)
         G = self.be.warp(img, invert(M), (self.W, self.H), L.interp, L.border)
         lift = (float(L.lift_k(lt)), tuple(np.float32(L.lift_tint(lt)))) if L.has_lift else None
         return self.be.over(B, G, lift, float(L.gain(lt)) * L.flicker.gain(t), op)
+
+    def _opaque_alpha(self, img):
+        """RGB image -> RGBA with alpha 1 (the GPU backend keeps images in their file's integer type, tagged)."""
+        xp = self.xp
+        a = getattr(img, "a", img)
+        one = np.iinfo(a.dtype).max if a.dtype.kind == "u" else 1.0
+        rgba = xp.concatenate([a, xp.full(a.shape[:2] + (1,), one, a.dtype)], axis=2)
+        if hasattr(img, "premul"):
+            t = type(img)(rgba)
+            t.premul = img.premul
+            return t
+        return rgba
 
     def _sprite_frame(self, L: SpriteLayer, g: int):
         fps = self.tl.fps
