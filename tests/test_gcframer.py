@@ -414,3 +414,81 @@ def test_check_reports_unreadable_video(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main(["check", str(p)])
     assert "unreadable" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- output
+def _decode_rgb(path, w, h):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+                          "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
+
+
+def _tags(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=color_space,color_primaries,color_transfer,color_range", "-of", "csv=p=0", str(path)],
+                         capture_output=True, text=True).stdout.strip()
+    return out.split(",")
+
+
+@needs_ffmpeg
+def test_ffmpeg_output_is_bt709(tmp_path, demo_timeline):
+    from gcframer.encode import Encoder
+    r = Renderer(demo_timeline, CPUBackend())
+    tl = demo_timeline
+    e = Encoder(str(tmp_path / "o.mp4"), tl.width, tl.height, tl.fps, "x264")
+    frames = [r.frame(g) for g in (30, 31, 32)]
+    for f in frames:
+        e.write(f)
+    e.close()
+    assert set(_tags(tmp_path / "o.mp4")) == {"tv", "bt709"}
+    dec = _decode_rgb(tmp_path / "o.mp4", tl.width, tl.height)
+    assert len(dec) == 3 and psnr(dec[1], frames[1]) > 35
+
+
+@needs_gpu
+def test_gpu_frame_copies_are_safe(demo_timeline):
+    r = Renderer(demo_timeline, GPU)
+    first = r.frame(10)
+    keep = first.copy()
+    for g in range(11, 40):                      # more frames than the GPU backend's buffer ring (16)
+        r.frame(g)
+    assert np.array_equal(first, keep)
+
+
+def _has_pynvvc():
+    from gcframer.encode import gpu_encoder_available
+    return GPU is not None and gpu_encoder_available()
+
+
+@needs_gpu
+@needs_ffmpeg
+def test_gpu_encoder_frames_and_quality(tmp_path, demo_timeline):
+    """Encoding straight from GPU memory: every frame, in order (incl. a crossfade), BT.709-tagged, close to the renderer."""
+    if not _has_pynvvc():
+        pytest.skip("PyNvVideoCodec / NVENC not available")
+    from gcframer.encode import GPUEncoder
+    tl = demo_timeline
+    f0, _ = tl.frames_of(1)
+    frames = range(f0 - 20, f0 + 20)              # across the first crossfade
+    r = Renderer(tl, GPU)
+    e = GPUEncoder(str(tmp_path / "g.mp4"), tl.width, tl.height, tl.fps)
+    for g in frames:
+        e.write_gpu(r.frame_gpu(g))
+    e.close()
+    assert set(_tags(tmp_path / "g.mp4")) == {"tv", "bt709"}
+    dec = _decode_rgb(tmp_path / "g.mp4", tl.width, tl.height)
+    assert len(dec) == len(frames)
+    for i, g in enumerate(frames):
+        if i % 7 == 0:
+            assert psnr(dec[i], r.frame(g)) > 35, g
+
+
+@needs_gpu
+@needs_ffmpeg
+def test_cli_render_uses_gpu_encoder(tmp_path, capsys):
+    if not _has_pynvvc():
+        pytest.skip("PyNvVideoCodec / NVENC not available")
+    from gcframer.cli import main
+    main(["render", os.path.join(DEMO, "timeline.yaml"), "-o", str(tmp_path / "c.mp4"), "--frames", "0:24", "--backend", "gpu", "-q"])
+    out = capsys.readouterr().out
+    assert "from GPU memory" in out and "24 frames" in out

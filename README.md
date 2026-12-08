@@ -19,15 +19,15 @@ Measured on a laptop: Intel Core i5-12450H (12 threads) and an RTX 3050 Laptop G
 | Demo timeline, compositing | 184 ms/frame | **8.4 ms/frame** | 22× |
 | Fire shot of the paintings example, compositing | 165 ms/frame | **15.1 ms/frame** | 11× |
 | 1080p H.264 video as the plate, with a camera move and caption | 73.9 ms/frame | **14.2 ms/frame** | 5.2× |
-| Demo timeline, full render to H.264 (x264 on the CPU, NVENC on the GPU) | 4.8 fps | **75 fps** | 16× |
+| Demo timeline, full render to H.264 (x264 on the CPU, NVENC on the GPU) | 4.8 fps | **111 fps** | 23× |
 
-*Compositing* means building each finished frame into host memory, without encoding (`gcframer bench`). The fire shot costs the GPU more than the demo because it resamples a 4000-pixel painting every frame. The two timelines stress different steps, so CPU and GPU costs don't rise and fall together. At the full-render rate, an hour of 24 fps video takes about 19 minutes on the GPU and 5 hours on the CPU.
+*Compositing* means building each finished frame into host memory, without encoding (`gcframer bench`). The fire shot costs the GPU more than the demo because it resamples a 4000-pixel painting every frame. The two timelines stress different steps, so CPU and GPU costs don't rise and fall together. At the full-render rate, an hour of 24 fps video takes about 13 minutes on the GPU and 5 hours on the CPU. On the GPU, frames are encoded straight from GPU memory; copying each frame to the host and piping it to ffmpeg instead (`--no-gpu-encode`) gives 75 fps.
 
 ## Install
 
 ```bash
 pip install gcframer            # CPU only
-pip install "gcframer[gpu]"     # + CuPy and the CUDA runtime/NVRTC wheels (no CUDA toolkit install needed)
+pip install "gcframer[gpu]"     # + CuPy, the CUDA runtime/NVRTC wheels and PyNvVideoCodec (no CUDA toolkit install needed)
 ```
 
 You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path.
@@ -56,6 +56,7 @@ from gcframer import Timeline, Renderer, get_backend
 tl = Timeline.load("timeline.yaml")
 r = Renderer(tl, get_backend("auto"))      # "gpu", "cpu" or "auto"
 frame = r.frame(120)                        # (H, W, 3) uint8 RGB numpy array
+gpu = r.frame_gpu(120)                      # the same frame as float32 0..1, still in GPU memory (CuPy)
 ```
 
 `Renderer(..., overlay=fn)` calls `fn(shot, frame_index, rgb)` on every finished frame, for anything the layers don't cover. It runs on the host, so for text prefer the `text` layer, which is drawn once and blended on the GPU.
@@ -149,7 +150,7 @@ Text sizes and offsets are fractions of the frame height. At the top level of a 
 - **Text drawn once.** Each text layer is rasterised once with Pillow into four masks (backing, shadow, stroke, fill). The shadow blur and soft backing are part of that step, so each frame is one kernel pass over the text's box (about 0.2 ms for a two-line caption with all four masks). Moving text is shifted with sub-pixel accuracy.
 - **Video and sequences decoded ahead.** Video clips are decoded by ffmpeg in a background process, a few frames ahead of the renderer, so decoding overlaps with compositing (`--video-decode nvdec` uses the GPU's decoder instead). Image sequences are read by a small thread pool the same way. Frames are exact: a clip's frame *i* is shown from *i / fps*, with accurate seeks when the renderer jumps.
 - **Hidden layers skipped.** Layers fully covered by an opaque layer above them aren't composited.
-- **Encoding.** ffmpeg runs in a writer thread fed from pinned host buffers, so encoding overlaps with compositing.
+- **Encoding from GPU memory.** With the GPU backend, each finished frame is converted to NV12 (BT.709) by a CUDA kernel and handed to NVENC through [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) while the next frame composites; only the compressed stream leaves the GPU, and ffmpeg just writes the container and audio. Without it (CPU backend, `--no-gpu-encode`, or PyNvVideoCodec missing), frames are copied to pinned host buffers and piped to ffmpeg from a writer thread. Either way the output is BT.709, limited range, and tagged as such.
 
 The CPU backend is the reference implementation. The test suite checks the GPU kernels against it: warps against OpenCV and against an exact float64 Lanczos, plus noise, splats, blur, and whole frames, which must reach PSNR above 45 dB.
 

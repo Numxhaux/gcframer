@@ -25,7 +25,7 @@ Source = "https://github.com/VishalRamKN/gcframer"
 Issues = "https://github.com/VishalRamKN/gcframer/issues"
 
 [project.optional-dependencies]
-gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*"]
+gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*", "PyNvVideoCodec>=2.2"]
 dev = ["pytest>=7"]
 
 [project.scripts]

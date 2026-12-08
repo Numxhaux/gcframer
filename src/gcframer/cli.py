@@ -19,7 +19,7 @@ import numpy as np
 
 from . import __version__
 from .backends import get_backend
-from .encode import Encoder
+from .encode import Encoder, GPUEncoder, gpu_encoder_available
 from .video import probe
 from .render import Renderer
 from .timeline import GroupLayer, ImageLayer, SpriteLayer, TextLayer, Timeline
@@ -51,14 +51,26 @@ def cmd_render(a):
     r = _renderer(a, tl, be)
     ranges = _frame_range(tl, a.shots, a.frames)
     audio = tl.audio if (tl.audio and not a.no_audio and len(ranges) == 1) else None
-    enc = Encoder(a.output, tl.width, tl.height, tl.fps, a.codec, a.quality, audio, ranges[0][0] / tl.fps)
+    offset = ranges[0][0] / tl.fps
+    direct = (be.name == "gpu" and a.codec in ("auto", "nvenc") and not a.no_gpu_encode and r.overlay is None
+              and tl.width % 2 == 0 and tl.height % 2 == 0 and gpu_encoder_available())
+    if direct:
+        enc = GPUEncoder(a.output, tl.width, tl.height, tl.fps, a.quality, audio, offset)
+
+        def write(g):
+            enc.write_gpu(r.frame_gpu(g))
+    else:
+        enc = Encoder(a.output, tl.width, tl.height, tl.fps, a.codec, a.quality, audio, offset)
+
+        def write(g):
+            enc.write(r.frame(g, copy=False))        # the writer queue (8) is shorter than the GPU's buffer ring (16)
     n = sum(b - s for s, b in ranges)
     print(f"gcframer {__version__}: {n} frames, {tl.width}x{tl.height}@{tl.fps}, backend {be.name}, codec {enc.codec}", flush=True)
     t0, done = time.time(), 0
     try:
         for s, b in ranges:
             for g in range(s, b):
-                enc.write(r.frame(g))
+                write(g)
                 done += 1
                 if not a.quiet and (done % 240 == 0 or done == n):
                     el = time.time() - t0
@@ -155,6 +167,8 @@ def main(argv=None):
     common(sp)
     sp.add_argument("--codec", default="auto", choices=["auto", "nvenc", "x264"])
     sp.add_argument("--quality", type=int, help="NVENC cq / x264 crf (default 18 / 16)")
+    sp.add_argument("--no-gpu-encode", action="store_true",
+                    help="with NVENC, copy frames to the host and encode through ffmpeg instead of straight from GPU memory")
     sp.add_argument("--shots", help="comma-separated shot ids")
     sp.add_argument("--frames", help="frame range A:B (end exclusive)")
     sp.add_argument("--no-audio", action="store_true")

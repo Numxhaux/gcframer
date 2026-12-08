@@ -204,9 +204,23 @@ class Renderer:
         self._videos.clear()
 
     # ------------------------------------------------------------------ public
-    def frame(self, g: int) -> np.ndarray:
-        """Frame g of the timeline as an (H, W, 3) uint8 RGB host array."""
-        tl, xp = self.tl, self.xp
+    def frame(self, g: int, copy: bool = True) -> np.ndarray:
+        """Frame g of the timeline as an (H, W, 3) uint8 RGB host array.
+
+        With copy=False the GPU backend returns one of a small ring of reused (pinned) buffers, which a later frame
+        overwrites: faster, for callers that consume each frame before asking for the next 16."""
+        o = self.frame_gpu(g)
+        out = self.be.to_host(self.be.quantize(o))
+        if copy and self.be.name == "gpu":
+            out = np.array(out)
+        if self.overlay is not None:
+            out = self.overlay(self.tl.shots[self.tl.shot_at_frame(g)], g, out)
+        return out
+
+    def frame_gpu(self, g: int):
+        """Frame g as an (H, W, 3) float32 0..1 array on the backend (cupy on the GPU), before quantising: the
+        input for encoding straight from GPU memory. Crossfades between shots are applied; the overlay hook is not."""
+        tl = self.tl
         t = g / tl.fps
         i = tl.shot_at_frame(g)
         s = tl.shots[i]
@@ -219,10 +233,7 @@ class Renderer:
             d = tl.shots[i + 1].transition
             w = ease((t - (s.end - d / 2)) / d)
             o = o * np.float32(1 - w) + self.graded(tl.shots[i + 1], t, g) * np.float32(w)
-        out = self.be.to_host(self.be.quantize(o))
-        if self.overlay is not None:
-            out = self.overlay(s, g, out)
-        return out
+        return o
 
     # ------------------------------------------------------------------ one shot
     def graded(self, s: Shot, t: float, g: int):
