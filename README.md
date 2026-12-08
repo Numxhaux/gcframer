@@ -2,9 +2,9 @@
 
 **GPU compositing framer: turns stills, image sequences and video clips into finished video.**
 
-![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes 144 frames in 2.2 s while the CPU is on frame 21, and the result card shows 11x faster](docs/demo.webp)
+![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes 144 frames in 2.2 s while the CPU is on frame 21, and the result card shows 11x faster](https://raw.githubusercontent.com/VishalRamKN/gcframer/main/docs/demo.webp)
 
-<sub>Made by [examples/paintings/showcase.py](examples/paintings/showcase.py): the build-up, then a replay of real per-frame timings from both backends. Painting: Aert van der Neer, *The Farrier* (1650s), The Metropolitan Museum of Art, [Open Access](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access) (CC0).</sub>
+<sub>Made by [examples/paintings/showcase.py](https://github.com/VishalRamKN/gcframer/blob/main/examples/paintings/showcase.py): the build-up, then a replay of real per-frame timings from both backends. Painting: Aert van der Neer, *The Farrier* (1650s), The Metropolitan Museum of Art, [Open Access](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access) (CC0).</sub>
 
 gcframer takes rendered or painted stills, image sequences or video clips, plus a timeline file (YAML or JSON), and produces a finished video. It handles camera moves (zoom and pan), animated fire and smoke sprites, rising embers, light flicker, titles and captions, crossfades, wipes, colour washes, grading and film grain. The compositing runs in custom CUDA kernels through [CuPy](https://cupy.dev), and the video is encoded with NVENC. Without an NVIDIA GPU, it falls back to a numpy/OpenCV CPU path that gives the same picture.
 
@@ -25,18 +25,19 @@ Measured on a laptop: Intel Core i5-12450H (12 threads) and an RTX 3050 Laptop G
 
 ## Install
 
-From a clone of this repository:
-
 ```bash
-pip install .            # CPU only
-pip install ".[gpu]"     # + CuPy and the CUDA runtime/NVRTC wheels (no CUDA toolkit install needed)
+pip install gcframer            # CPU only
+pip install "gcframer[gpu]"     # + CuPy and the CUDA runtime/NVRTC wheels (no CUDA toolkit install needed)
 ```
 
 You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path.
 
 ## Quick start
 
+The examples live in the repository:
+
 ```bash
+git clone https://github.com/VishalRamKN/gcframer && cd gcframer
 python examples/make_demo_assets.py                    # procedural demo images (no downloads)
 gcframer render examples/demo/timeline.yaml -o demo.mp4
 gcframer sheet  examples/demo/timeline.yaml -o sheet.png   # start / middle / end of every shot
@@ -162,4 +163,4 @@ pytest -q                 # GPU tests are skipped when CuPy or a GPU is missing
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/VishalRamKN/gcframer/blob/main/LICENSE).

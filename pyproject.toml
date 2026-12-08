@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,10 +12,17 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.22", "opencv-python-headless>=4.6", "pyyaml>=6", "pillow>=10.1"]
 keywords = ["video", "compositing", "cuda", "gpu", "ken burns", "motion graphics", "nvenc"]
 classifiers = [
+  "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
   "Topic :: Multimedia :: Video",
   "Environment :: GPU :: NVIDIA CUDA",
 ]
+
+[project.urls]
+Homepage = "https://github.com/VishalRamKN/gcframer"
+Source = "https://github.com/VishalRamKN/gcframer"
+Issues = "https://github.com/VishalRamKN/gcframer/issues"
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*"]
