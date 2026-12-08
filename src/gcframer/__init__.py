@@ -4,7 +4,7 @@
     tl = Timeline.load("timeline.yaml")
     frame = Renderer(tl, get_backend("auto")).frame(0)   # (H, W, 3) uint8 RGB
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .backends import CPUBackend, get_backend  # noqa: E402
 from .render import Renderer  # noqa: E402
