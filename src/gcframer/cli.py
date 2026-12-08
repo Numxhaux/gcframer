@@ -12,6 +12,7 @@ on the CPU by default; --video-decode nvdec uses the GPU's decoder.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -74,7 +75,10 @@ def cmd_render(a):
             for g in range(s, b):
                 write(g)
                 done += 1
-                if not a.quiet and (done % 240 == 0 or done == n):
+                if a.progress_json and (done % 12 == 0 or done == n):
+                    el = time.time() - t0
+                    print(json.dumps({"done": done, "total": n, "fps": round(done / el, 2)}), flush=True)
+                elif not a.quiet and (done % 240 == 0 or done == n):
                     el = time.time() - t0
                     print(f"  {done}/{n}  {done / el:.1f} fps  eta {(n - done) / max(done / el, 1e-9):.0f} s", flush=True)
     finally:
@@ -177,6 +181,8 @@ def main(argv=None):
     sp.add_argument("--frames", help="frame range A:B (end exclusive)")
     sp.add_argument("--no-audio", action="store_true")
     sp.add_argument("-q", "--quiet", action="store_true")
+    sp.add_argument("--progress-json", action="store_true",
+                    help='print progress as JSON lines {"done", "total", "fps"} (for tools such as the Blender add-on)')
     sp.set_defaults(fn=cmd_render)
 
     sp = sub.add_parser("sheet", help="contact sheet: start / middle / end of each shot")

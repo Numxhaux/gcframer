@@ -1,0 +1,704 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""gcframer for Blender: render one still per shot, then finish the stills into video with gcframer.
+
+Shots are timeline markers: a shot runs from its marker to the next one (the last to the scene's end frame) and is
+seen through the camera bound to its marker (Ctrl+B in the timeline), or the scene camera. Each enabled view
+layer is rendered as its own still: the plate (opaque) and overlays (transparent, e.g. a foreground with the rest
+held out). Empties marked as fire or embers are projected into each shot's still, so gcframer can put animated
+fire and rising embers exactly there. Camera moves, fire, embers, light flicker, captions, crossfades, grading
+and encoding are then done by gcframer, which runs as a separate program (pip install gcframer).
+"""
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+
+import bpy
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty,
+                       StringProperty)
+from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Vector
+
+# camera move presets: zoom (start, end), pan start (x, y), pan end (x, y); pan is -1..1 of the room the zoom
+# leaves (x: -1 shows the left edge, y: -1 the top)
+MOVES = {
+    "PUSH_IN": ((1.0, 1.12), (0.0, 0.0), (0.0, 0.0)),
+    "PULL_OUT": ((1.12, 1.0), (0.0, 0.0), (0.0, 0.0)),
+    "PAN_RIGHT": ((1.1, 1.1), (-0.7, 0.0), (0.7, 0.0)),
+    "PAN_LEFT": ((1.1, 1.1), (0.7, 0.0), (-0.7, 0.0)),
+    "RISE": ((1.1, 1.1), (0.0, 0.7), (0.0, -0.7)),
+    "SINK": ((1.1, 1.1), (0.0, -0.7), (0.0, 0.7)),
+    "STATIC": ((1.0, 1.0), (0.0, 0.0), (0.0, 0.0)),
+}
+FLICKER_WAVES = [[0.07, 11.0, 0.0], [0.05, 17.3, 1.0], [0.04, 6.1, 0.0]]
+
+
+# ------------------------------------------------------------------------------------------------ properties
+
+class GCF_ShotSettings(bpy.types.PropertyGroup):
+    """Stored on each timeline marker."""
+    include: BoolProperty(name="Include", default=True, description="Put this shot in the video")
+    still_offset: IntProperty(name="Still Frame Offset", default=0, min=0,
+                              description="Frames after the marker at which the shot's still is rendered")
+    move: EnumProperty(name="Camera Move", default="PUSH_IN", items=[
+        ("PUSH_IN", "Push In", "Slow zoom in"), ("PULL_OUT", "Pull Out", "Slow zoom out"),
+        ("PAN_RIGHT", "Pan Right", ""), ("PAN_LEFT", "Pan Left", ""), ("RISE", "Rise", "Tilt up"),
+        ("SINK", "Sink", "Tilt down"), ("STATIC", "Static", "No move"), ("CUSTOM", "Custom", "Set zoom and pan")])
+    zoom_start: FloatProperty(name="Zoom Start", default=1.0, min=1.0, soft_max=2.0)
+    zoom_end: FloatProperty(name="Zoom End", default=1.12, min=1.0, soft_max=2.0)
+    pan_start: FloatVectorProperty(name="Pan Start", size=2, default=(0.0, 0.0), min=-1.0, max=1.0,
+                                   description="-1..1 of the room the zoom leaves (x: -1 = left edge, y: -1 = top)")
+    pan_end: FloatVectorProperty(name="Pan End", size=2, default=(0.0, 0.0), min=-1.0, max=1.0)
+    ease: FloatProperty(name="Ease", default=0.85, min=0.0, max=1.0, description="0 = constant speed, 1 = smooth start and stop")
+    transition: FloatProperty(name="Crossfade", default=0.0, min=0.0, soft_max=3.0, unit="TIME_ABSOLUTE",
+                              description="Crossfade from the previous shot, in seconds, centred on the cut")
+    caption: StringProperty(name="Caption", default="", description="Text shown over the shot (\\n for a new line)")
+
+
+class GCF_LayerSettings(bpy.types.PropertyGroup):
+    """Stored on each view layer."""
+    role: EnumProperty(name="gcframer Role", default="AUTO", items=[
+        ("AUTO", "Auto", "The first enabled view layer is the plate, the others are overlays"),
+        ("PLATE", "Plate", "Opaque background still; fire and embers go on it"),
+        ("OVERLAY", "Overlay", "Transparent still composited over the fire and embers (hold out what is behind)"),
+        ("SKIP", "Skip", "Not rendered for gcframer")])
+
+
+class GCF_EffectSettings(bpy.types.PropertyGroup):
+    """Stored on each object; used on empties. The empty marks the base of the effect, its size the height."""
+    fire: BoolProperty(name="Fire", default=False, description="Animated fire sprite at this empty")
+    frames: StringProperty(name="Frames", subtype="FILE_PATH", default="",
+                           description="Folder of PNG frames, or a glob such as //fire/*.png (screen-blended)")
+    mask: StringProperty(name="Mask", subtype="FILE_PATH", default="", description="Optional ground mask image")
+    pivot: FloatVectorProperty(name="Pivot", size=2, default=(0.5, 0.96), min=0.0, max=1.0,
+                               description="Point of the sprite placed on the empty (0.5, 1 = bottom centre)")
+    loop_start: IntProperty(name="Loop Start", default=0, min=0, description="Frame the sprite loops back to")
+    loop_blend: IntProperty(name="Loop Blend", default=0, min=0, description="Frames blended across the loop")
+    color: FloatVectorProperty(name="Colour", subtype="COLOR", size=3, default=(1.6, 1.3, 1.1), min=0.0, soft_max=3.0)
+    glow: FloatProperty(name="Glow", default=0.35, min=0.0, soft_max=1.5)
+    flicker: FloatProperty(name="Light Flicker", default=0.15, min=0.0, max=1.0,
+                           description="How much the plate's light flickers with the fire")
+    embers: BoolProperty(name="Embers", default=False, description="Rising embers from this empty")
+    ember_count: IntProperty(name="Count", default=150, min=1, soft_max=1000)
+    ember_density: FloatProperty(name="Density", default=0.7, min=0.0, max=1.0)
+    ember_size: FloatProperty(name="Emitter Size", default=0.8, min=0.01, soft_max=3.0,
+                              description="Emitter size relative to the empty's size")
+    ember_color: FloatVectorProperty(name="Ember Colour", subtype="COLOR", size=3, default=(1.3, 0.5, 0.12), min=0.0,
+                                     soft_max=3.0)
+
+
+class GCF_SceneSettings(bpy.types.PropertyGroup):
+    output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="//gcframer/")
+    video_name: StringProperty(name="Video File", default="video.mp4")
+    width: IntProperty(name="Width", default=1920, min=16, step=2)
+    height: IntProperty(name="Height", default=1080, min=16, step=2)
+    audio: StringProperty(name="Audio", subtype="FILE_PATH", default="", description="Optional soundtrack")
+    fade_in: FloatProperty(name="Fade In", default=0.5, min=0.0, unit="TIME_ABSOLUTE")
+    fade_out: FloatProperty(name="Fade Out", default=0.5, min=0.0, unit="TIME_ABSOLUTE")
+    saturation: FloatProperty(name="Saturation", default=1.0, min=0.0, soft_max=2.0)
+    grain: FloatProperty(name="Grain", default=0.01, min=0.0, soft_max=0.05, precision=3)
+    grain_scale: IntProperty(name="Grain Size", default=2, min=1, max=8)
+    backend: EnumProperty(name="Backend", default="AUTO", items=[
+        ("AUTO", "Auto", "GPU when available"), ("GPU", "GPU", "CUDA"), ("CPU", "CPU", "")])
+    skip_existing: BoolProperty(name="Keep Existing Stills", default=False,
+                                description="Don't re-render stills that already exist (resume an interrupted run)")
+    shot_index: IntProperty(default=0)
+
+
+class GCF_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+    executable: StringProperty(
+        name="gcframer", subtype="FILE_PATH", default="",
+        description="The gcframer program, or a Python interpreter that has gcframer installed. "
+                    "Empty: find gcframer on the PATH")
+
+    def draw(self, context):
+        self.layout.prop(self, "executable")
+        self.layout.operator("gcframer.check_install")
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+
+def gcframer_command(context):
+    exe = ""
+    addon = context.preferences.addons.get(__package__)
+    if addon and addon.preferences:
+        exe = addon.preferences.executable.strip()
+    if exe:
+        exe = bpy.path.abspath(exe)
+        if os.path.basename(exe).lower().startswith("python"):
+            return [exe, "-m", "gcframer"]
+        return [exe]
+    found = shutil.which("gcframer")
+    if found:
+        return [found]
+    raise RuntimeError("gcframer not found: install it (pip install \"gcframer[gpu]\") and set its path "
+                       "in the add-on's preferences")
+
+
+def output_dir(scene):
+    d = scene.gcframer.output_dir
+    if d.startswith("//") and not bpy.data.filepath:
+        raise RuntimeError("Save the .blend file first, or set an absolute output folder")
+    return os.path.abspath(bpy.path.abspath(d))
+
+
+def _safe(name):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "shot"
+
+
+class Shot:
+    def __init__(self, marker, start, end, camera, sid):
+        self.marker, self.start, self.end, self.camera, self.id = marker, start, end, camera, sid
+        s = marker.gcframer
+        self.settings = s
+        self.still_frame = min(start + s.still_offset, end - 1)
+
+
+def collect_shots(scene):
+    """Shots from the timeline markers, in time order (excluded ones dropped)."""
+    ms = sorted(scene.timeline_markers, key=lambda m: m.frame)
+    if not ms:
+        raise RuntimeError("Add a timeline marker at the start of each shot (M in the timeline) and bind a camera "
+                           "to it (Ctrl+B)")
+    shots, used = [], set()
+    for i, m in enumerate(ms):
+        end = ms[i + 1].frame if i + 1 < len(ms) else scene.frame_end + 1
+        if end <= m.frame or not m.gcframer.include:
+            continue
+        cam = m.camera or scene.camera
+        if cam is None:
+            raise RuntimeError(f"Shot {m.name!r} has no camera: bind one to its marker (Ctrl+B) or set a scene camera")
+        sid, k = _safe(m.name), 2
+        while sid in used:
+            sid, k = f"{_safe(m.name)}_{k}", k + 1
+        used.add(sid)
+        shots.append(Shot(m, m.frame, end, cam, sid))
+    if not shots:
+        raise RuntimeError("No shots: every marker is excluded or ends at the next one")
+    return shots
+
+
+def layer_roles(scene):
+    """[(view_layer, 'PLATE' | 'OVERLAY')] in render order: one plate first, then the overlays."""
+    used = [vl for vl in scene.view_layers if vl.use and vl.gcframer.role != "SKIP"]
+    plate = next((vl for vl in used if vl.gcframer.role == "PLATE"), None)
+    if plate is None:
+        plate = next((vl for vl in used if vl.gcframer.role == "AUTO"), None)
+    if plate is None:
+        raise RuntimeError("No view layer to use as the plate: enable one and set its gcframer role to Plate or Auto")
+    return [(plate, "PLATE")] + [(vl, "OVERLAY") for vl in used if vl is not plate]
+
+
+def still_path(out, shot, view_layer):
+    return os.path.join(out, "stills", f"{shot.id}__{_safe(view_layer.name)}.png")
+
+
+def project(scene, cam, obj):
+    """Anchor (fractions of the picture, y down) and height (fraction of the picture height) of an empty in the
+    current frame, or None when it is behind the camera or far outside the picture."""
+    base = obj.matrix_world.translation
+    size = obj.empty_display_size * obj.matrix_world.to_scale().z
+    p = world_to_camera_view(scene, cam, base)
+    top = world_to_camera_view(scene, cam, base + Vector((0.0, 0.0, size)))
+    near = cam.data.clip_start
+    if p.z <= near or top.z <= near:
+        return None
+    r = scene.render
+    aspect = (r.resolution_x * r.pixel_aspect_x) / (r.resolution_y * r.pixel_aspect_y)
+    h = ((top.x - p.x) ** 2 * aspect ** 2 + (top.y - p.y) ** 2) ** 0.5
+    x, y = p.x, 1.0 - p.y
+    if not (-0.5 <= x <= 1.5 and -0.5 <= y <= 1.5 + h):
+        return None
+    return (x, y), h
+
+
+def effect_objects(scene):
+    return [o for o in scene.objects if o.type == "EMPTY" and not o.hide_render
+            and (o.gcframer.fire or o.gcframer.embers)]
+
+
+def _frames_glob(path):
+    p = bpy.path.abspath(path)
+    if os.path.isdir(p):
+        p = os.path.join(p, "*.png")
+    return os.path.abspath(p)
+
+
+def _fps(scene):
+    fps = scene.render.fps / scene.render.fps_base
+    return round(fps), abs(fps - round(fps)) > 1e-3
+
+
+def build_timeline(scene, shots=None):
+    """The gcframer timeline (a dict) for the scene. Sets the frame and camera per shot, then restores them."""
+    g = scene.gcframer
+    out = output_dir(scene)
+    shots = shots or collect_shots(scene)
+    roles = layer_roles(scene)
+    fps, inexact = _fps(scene)
+    if inexact:
+        print(f"gcframer: the scene's frame rate is rounded to {fps} fps")
+    effects = effect_objects(scene)
+    keep = scene.camera, scene.frame_current
+    tl_shots = []
+    try:
+        for i, sh in enumerate(shots):
+            s = sh.settings
+            scene.camera = sh.camera
+            scene.frame_set(sh.still_frame)
+            plate = {"type": "image", "name": "plate", "src": still_path(out, sh, roles[0][0])}
+            layers, flicker = [plate], 0.0
+            for o in effects:
+                pr = project(scene, sh.camera, o)
+                if pr is None:
+                    continue
+                (ax, ay), h = pr
+                e = o.gcframer
+                if e.fire and e.frames:
+                    sp = {"type": "sprite", "name": o.name, "frames": _frames_glob(e.frames), "anchor": [ax, ay],
+                          "pivot": list(e.pivot), "height": h, "color": list(e.color)}
+                    if e.mask:
+                        sp["mask"] = os.path.abspath(bpy.path.abspath(e.mask))
+                    if e.loop_start:
+                        sp["loop_start"], sp["loop_blend"] = e.loop_start, min(e.loop_blend, e.loop_start)
+                    if e.glow > 0:
+                        sp["glow"] = {"downscale": 8, "sigma": 9, "strength": e.glow, "clip": 0.6}
+                    layers.append(sp)
+                    flicker = max(flicker, e.flicker)
+                if e.embers:
+                    layers.append({"type": "particles", "name": o.name + " embers", "anchor": [ax, ay],
+                                   "scale": h * e.ember_size, "count": e.ember_count, "density": e.ember_density,
+                                   "color": list(e.ember_color), "seed": 5 + i})
+            if flicker > 0:
+                plate["flicker"] = {"depth": flicker, "waves": FLICKER_WAVES}
+            layers += [{"type": "image", "name": vl.name, "src": still_path(out, sh, vl)} for vl, _ in roles[1:]]
+            if s.caption.strip():
+                layers.append({"type": "text", "text": s.caption.replace("\\n", "\n"), "size": 0.045,
+                               "position": [0.5, 0.92], "anchor": [0.5, 1.0], "fade": 0.5,
+                               "shadow": {"offset": [0, 0.003], "blur": 0.01, "opacity": 0.6},
+                               "backing": {"opacity": 0.35, "padding": [0.03, 0.015], "softness": 0.02}})
+            if s.move == "CUSTOM":
+                zoom, p0, p1 = (s.zoom_start, s.zoom_end), tuple(s.pan_start), tuple(s.pan_end)
+            else:
+                zoom, p0, p1 = MOVES[s.move]
+            d = {"id": sh.id, "duration": (sh.end - sh.start) / fps,
+                 "move": {"zoom": list(zoom), "pan": [list(p0), list(p1)], "ease": s.ease}, "layers": layers}
+            if i > 0 and s.transition > 0:
+                d["transition"] = s.transition
+            tl_shots.append(d)
+    finally:
+        scene.camera = keep[0]
+        scene.frame_set(keep[1])
+    if g.fade_in > 0:
+        tl_shots[0]["fade_in"] = g.fade_in
+    if g.fade_out > 0:
+        tl_shots[-1]["fade_out"] = g.fade_out
+    tl = {"width": g.width - g.width % 2, "height": g.height - g.height % 2, "fps": fps,
+          "grade": {"saturation": g.saturation, "grain": g.grain, "grain_scale": g.grain_scale}, "shots": tl_shots}
+    if g.audio:
+        tl["audio"] = os.path.abspath(bpy.path.abspath(g.audio))
+    return tl
+
+
+def write_timeline(scene):
+    out = output_dir(scene)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, "timeline.json")
+    with open(path, "w") as f:
+        json.dump(build_timeline(scene), f, indent=1)
+    return path
+
+
+def render_stills(context, report=print):
+    """Render every shot's still, one PNG per view layer. Returns the number rendered."""
+    scene = context.scene
+    g = scene.gcframer
+    out = output_dir(scene)
+    shots, roles = collect_shots(scene), layer_roles(scene)
+    os.makedirs(os.path.join(out, "stills"), exist_ok=True)
+    r, im = scene.render, scene.render.image_settings
+    keep = dict(camera=scene.camera, frame=scene.frame_current, film=r.film_transparent, path=r.filepath,
+                fmt=im.file_format, mode=im.color_mode, depth=im.color_depth,
+                use={vl.name: vl.use for vl in scene.view_layers})
+    jobs = [(sh, vl, role) for sh in shots for vl, role in roles
+            if not (g.skip_existing and os.path.exists(still_path(out, sh, vl)))]
+    wm = context.window_manager
+    wm.progress_begin(0, max(len(jobs), 1))
+    try:
+        im.file_format, im.color_mode, im.color_depth = "PNG", "RGBA", "16"
+        for k, (sh, vl, role) in enumerate(jobs):
+            scene.camera = sh.camera
+            scene.frame_set(sh.still_frame)
+            for v in scene.view_layers:
+                v.use = v == vl
+            r.film_transparent = role == "OVERLAY"
+            r.filepath = still_path(out, sh, vl)
+            report(f"gcframer: still {k + 1}/{len(jobs)}: shot {sh.id}, layer {vl.name}, frame {sh.still_frame}")
+            bpy.ops.render.render(write_still=True)
+            wm.progress_update(k + 1)
+    finally:
+        wm.progress_end()
+        for v in scene.view_layers:
+            v.use = keep["use"].get(v.name, v.use)
+        r.film_transparent, r.filepath = keep["film"], keep["path"]
+        im.file_format, im.color_mode, im.color_depth = keep["fmt"], keep["mode"], keep["depth"]
+        scene.camera = keep["camera"]
+        scene.frame_set(keep["frame"])
+    return len(jobs)
+
+
+# ------------------------------------------------------------------------------------------------ operators
+
+class GCF_OT_render_stills(bpy.types.Operator):
+    """Render one still per shot and view layer into the output folder"""
+    bl_idname = "gcframer.render_stills"
+    bl_label = "Render Stills"
+
+    def execute(self, context):
+        try:
+            n = render_stills(context)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"gcframer: rendered {n} stills")
+        return {"FINISHED"}
+
+
+class GCF_OT_write_timeline(bpy.types.Operator):
+    """Write the gcframer timeline (timeline.json) to the output folder, to edit or render it by hand"""
+    bl_idname = "gcframer.write_timeline"
+    bl_label = "Write Timeline"
+
+    def execute(self, context):
+        try:
+            path = write_timeline(context.scene)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"gcframer: wrote {path}")
+        return {"FINISHED"}
+
+
+def _failure(output, code=1):
+    if "unrecognized arguments" in output:
+        return "This add-on needs gcframer 0.3.0 or newer: pip install -U \"gcframer[gpu]\""
+    last = next((x for x in reversed(output.strip().splitlines()) if x.strip()), "")
+    return f"gcframer stopped ({code}): {last}"
+
+
+JOB = {"proc": None, "label": "", "done": 0, "total": 0, "fps": 0.0, "lines": []}
+
+
+class _RunGcframer:
+    """Runs gcframer in the background; blocks in background mode (blender -b) or with blocking=True."""
+    blocking: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    def command(self, context, tl, out):
+        raise NotImplementedError
+
+    def finished(self, context, out):
+        pass
+
+    def execute(self, context):
+        if JOB["proc"] is not None:
+            self.report({"ERROR"}, "gcframer is already running")
+            return {"CANCELLED"}
+        try:
+            tl = write_timeline(context.scene)
+            cmd, self.out = self.command(context, tl, output_dir(context.scene))
+            cmd = gcframer_command(context) + cmd
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        print("gcframer:", " ".join(cmd))
+        if self.blocking or bpy.app.background:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            print(p.stdout[-4000:] + p.stderr[-4000:])
+            if p.returncode:
+                self.report({"ERROR"}, _failure(p.stderr or p.stdout))
+                return {"CANCELLED"}
+            self.finished(context, self.out)
+            return {"FINISHED"}
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self.q = queue.Queue()
+        threading.Thread(target=lambda: [self.q.put(line) for line in proc.stdout], daemon=True).start()
+        JOB.update(proc=proc, label=self.bl_label, done=0, total=0, fps=0.0, lines=[])
+        self.timer = context.window_manager.event_timer_add(0.25, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        proc = JOB["proc"]
+        if event.type == "ESC" or JOB.get("cancel"):
+            proc.terminate()
+        if event.type != "TIMER" and event.type != "ESC":
+            return {"PASS_THROUGH"}
+        while not self.q.empty():
+            line = self.q.get().rstrip()
+            try:
+                d = json.loads(line)
+                JOB.update(done=d["done"], total=d["total"], fps=d["fps"])
+            except (ValueError, KeyError, TypeError):
+                JOB["lines"] = (JOB["lines"] + [line])[-30:]
+                print("gcframer:", line)
+        for area in context.screen.areas:
+            area.tag_redraw()
+        if proc.poll() is None:
+            return {"PASS_THROUGH"}
+        context.window_manager.event_timer_remove(self.timer)
+        JOB.update(proc=None, cancel=False)
+        if proc.returncode:
+            self.report({"ERROR"}, _failure("\n".join(JOB["lines"]), proc.returncode))
+            return {"CANCELLED"}
+        self.finished(context, self.out)
+        return {"FINISHED"}
+
+
+class GCF_OT_render_video(_RunGcframer, bpy.types.Operator):
+    """Write the timeline and render the video with gcframer (Esc cancels)"""
+    bl_idname = "gcframer.render_video"
+    bl_label = "Render Video"
+
+    def command(self, context, tl, out):
+        g = context.scene.gcframer
+        video = os.path.join(out, g.video_name or "video.mp4")
+        return ["render", tl, "-o", video, "--backend", g.backend.lower(), "--progress-json"], video
+
+    def finished(self, context, out):
+        self.report({"INFO"}, f"gcframer: wrote {out}")
+
+
+class GCF_OT_preview_sheet(_RunGcframer, bpy.types.Operator):
+    """Render a contact sheet (start, middle and end of every shot) and show it in an Image Editor"""
+    bl_idname = "gcframer.preview_sheet"
+    bl_label = "Contact Sheet"
+
+    def command(self, context, tl, out):
+        sheet = os.path.join(out, "sheet.png")
+        return ["sheet", tl, "-o", sheet, "--backend", context.scene.gcframer.backend.lower()], sheet
+
+    def finished(self, context, out):
+        img = bpy.data.images.get("gcframer sheet")
+        if img is None:
+            img = bpy.data.images.load(out)
+            img.name = "gcframer sheet"
+        else:
+            img.filepath = out
+            img.reload()
+        shown = False
+        for area in (context.screen.areas if context.screen else []):
+            if area.type == "IMAGE_EDITOR":
+                area.spaces.active.image = img
+                shown = True
+                break
+        self.report({"INFO"}, "gcframer: contact sheet " + ("shown in the Image Editor" if shown else
+                                                            "loaded as image 'gcframer sheet' (open an Image Editor)"))
+
+
+class GCF_OT_cancel(bpy.types.Operator):
+    """Stop the running gcframer job"""
+    bl_idname = "gcframer.cancel"
+    bl_label = "Cancel"
+
+    def execute(self, context):
+        JOB["cancel"] = True
+        return {"FINISHED"}
+
+
+class GCF_OT_check_install(bpy.types.Operator):
+    """Run gcframer --version"""
+    bl_idname = "gcframer.check_install"
+    bl_label = "Check gcframer"
+
+    def execute(self, context):
+        try:
+            cmd = gcframer_command(context)
+            p = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=60)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if p.returncode:
+            self.report({"ERROR"}, (p.stderr or p.stdout).strip()[-300:])
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"gcframer {p.stdout.strip()} ({' '.join(cmd)})")
+        return {"FINISHED"}
+
+
+class GCF_OT_add_effect(bpy.types.Operator):
+    """Add an empty marking a fire (and its embers) for gcframer at the 3D cursor"""
+    bl_idname = "gcframer.add_effect"
+    bl_label = "gcframer Fire"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        bpy.ops.object.empty_add(type="SINGLE_ARROW", location=context.scene.cursor.location)
+        o = context.active_object
+        o.name = "Fire"
+        o.gcframer.fire = o.gcframer.embers = True
+        return {"FINISHED"}
+
+
+# ------------------------------------------------------------------------------------------------ UI
+
+class GCF_UL_shots(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_prop, index=0):
+        row = layout.row(align=True)
+        row.prop(item.gcframer, "include", text="")
+        row.label(text=item.name, icon="MARKER_HLT" if item.select else "MARKER")
+        row.label(text=f"{item.frame}")
+        row.label(text=item.camera.name if item.camera else "(scene camera)", icon="CAMERA_DATA")
+
+
+class GCF_PT_main(bpy.types.Panel):
+    bl_label = "gcframer"
+    bl_space_type, bl_region_type, bl_context = "PROPERTIES", "WINDOW", "output"
+
+    def draw(self, context):
+        g = context.scene.gcframer
+        lay = self.layout
+        lay.use_property_split = True
+        lay.prop(g, "output_dir")
+        col = lay.column(align=True)
+        col.prop(g, "width")
+        col.prop(g, "height")
+        lay.prop(g, "video_name")
+        lay.prop(g, "audio")
+        lay.prop(g, "backend")
+        lay.use_property_split = False
+        if JOB["proc"] is not None:
+            f = JOB["done"] / JOB["total"] if JOB["total"] else 0.0
+            row = lay.row()
+            row.progress(factor=f, text=f"{JOB['label']}: {JOB['done']}/{JOB['total']}  {JOB['fps']:.0f} fps")
+            row.operator("gcframer.cancel", text="", icon="X")
+        row = lay.row(align=True)
+        row.operator("gcframer.render_stills", icon="RENDER_STILL")
+        row.prop(g, "skip_existing", text="", icon="FILE_TICK")
+        row = lay.row(align=True)
+        row.operator("gcframer.preview_sheet", icon="IMAGE_DATA")
+        row.operator("gcframer.render_video", icon="RENDER_ANIMATION")
+        lay.operator("gcframer.write_timeline", icon="FILE_TEXT")
+
+
+class GCF_PT_shots(bpy.types.Panel):
+    bl_label = "Shots"
+    bl_parent_id = "GCF_PT_main"
+    bl_space_type, bl_region_type, bl_context = "PROPERTIES", "WINDOW", "output"
+
+    def draw(self, context):
+        scene, g = context.scene, context.scene.gcframer
+        lay = self.layout
+        if not scene.timeline_markers:
+            lay.label(text="Add a marker at each shot's start (M), bind a camera (Ctrl+B)", icon="INFO")
+            return
+        lay.template_list("GCF_UL_shots", "", scene, "timeline_markers", g, "shot_index", rows=4)
+        if not 0 <= g.shot_index < len(scene.timeline_markers):
+            return
+        s = scene.timeline_markers[g.shot_index].gcframer
+        lay.use_property_split = True
+        lay.prop(s, "still_offset")
+        lay.prop(s, "move")
+        if s.move == "CUSTOM":
+            col = lay.column(align=True)
+            col.prop(s, "zoom_start")
+            col.prop(s, "zoom_end")
+            lay.prop(s, "pan_start")
+            lay.prop(s, "pan_end")
+        lay.prop(s, "ease")
+        lay.prop(s, "transition")
+        lay.prop(s, "caption")
+
+
+class GCF_PT_layers(bpy.types.Panel):
+    bl_label = "Layers and Grade"
+    bl_parent_id = "GCF_PT_main"
+    bl_space_type, bl_region_type, bl_context = "PROPERTIES", "WINDOW", "output"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        scene, g = context.scene, context.scene.gcframer
+        lay = self.layout
+        for vl in scene.view_layers:
+            row = lay.row()
+            row.active = vl.use
+            row.label(text=vl.name, icon="RENDERLAYERS")
+            row.prop(vl.gcframer, "role", text="")
+        lay.use_property_split = True
+        lay.separator()
+        lay.prop(g, "saturation")
+        lay.prop(g, "grain")
+        lay.prop(g, "grain_scale")
+        col = lay.column(align=True)
+        col.prop(g, "fade_in")
+        col.prop(g, "fade_out")
+
+
+class GCF_PT_effect(bpy.types.Panel):
+    bl_label = "gcframer Effect"
+    bl_space_type, bl_region_type, bl_context = "PROPERTIES", "WINDOW", "object"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type == "EMPTY"
+
+    def draw(self, context):
+        e = context.object.gcframer
+        lay = self.layout
+        lay.label(text="The empty marks the base; its size sets the height", icon="INFO")
+        lay.prop(e, "fire")
+        lay.use_property_split = True
+        col = lay.column()
+        col.active = e.fire
+        col.prop(e, "frames")
+        col.prop(e, "mask")
+        col.prop(e, "pivot")
+        r = col.column(align=True)
+        r.prop(e, "loop_start")
+        r.prop(e, "loop_blend")
+        col.prop(e, "color")
+        col.prop(e, "glow")
+        col.prop(e, "flicker")
+        lay.use_property_split = False
+        lay.prop(e, "embers")
+        lay.use_property_split = True
+        col = lay.column()
+        col.active = e.embers
+        col.prop(e, "ember_count")
+        col.prop(e, "ember_density")
+        col.prop(e, "ember_size")
+        col.prop(e, "ember_color")
+
+
+def _menu_add(self, context):
+    self.layout.operator("gcframer.add_effect", icon="LIGHT_POINT")
+
+
+CLASSES = (GCF_ShotSettings, GCF_LayerSettings, GCF_EffectSettings, GCF_SceneSettings, GCF_Preferences,
+           GCF_OT_render_stills, GCF_OT_write_timeline, GCF_OT_render_video, GCF_OT_preview_sheet, GCF_OT_cancel,
+           GCF_OT_check_install, GCF_OT_add_effect, GCF_UL_shots, GCF_PT_main, GCF_PT_shots, GCF_PT_layers,
+           GCF_PT_effect)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    bpy.types.TimelineMarker.gcframer = PointerProperty(type=GCF_ShotSettings)
+    bpy.types.ViewLayer.gcframer = PointerProperty(type=GCF_LayerSettings)
+    bpy.types.Object.gcframer = PointerProperty(type=GCF_EffectSettings)
+    bpy.types.Scene.gcframer = PointerProperty(type=GCF_SceneSettings)
+    bpy.types.VIEW3D_MT_add.append(_menu_add)
+
+
+def unregister():
+    if JOB["proc"] is not None:
+        JOB["proc"].terminate()
+        JOB["proc"] = None
+    bpy.types.VIEW3D_MT_add.remove(_menu_add)
+    for t in (bpy.types.TimelineMarker, bpy.types.ViewLayer, bpy.types.Object, bpy.types.Scene):
+        del t.gcframer
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)

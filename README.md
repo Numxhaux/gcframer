@@ -91,6 +91,7 @@ Options for `render` (and, where they apply, `sheet` and `bench`):
 | `--frames A:B` / `--shots ID,ID` | Render part of the timeline. Audio is kept, in sync, for one range or one shot, and left out for several shots |
 | `--no-audio` | Leave out the timeline's audio track |
 | `-q` | No progress output |
+| `--progress-json` | Progress as JSON lines (`{"done", "total", "fps"}`), for tools that drive gcframer |
 
 ## Timeline
 
@@ -172,13 +173,32 @@ Sprites and particles attach to the first image layer of their list, or to the o
 
 Text sizes and offsets are fractions of the frame height. At the top level of a shot, text is composited after the grade, so grain and saturation don't touch it; set `graded: true` to put it under the grade, in list order. Inside a group, text is composited in place. Text crossfades and fades with its shot.
 
+## Blender add-on
+
+The add-on in [`blender/`](https://github.com/VishalRamKN/gcframer/tree/main/blender) turns a Blender scene into a finished video: Blender renders one still per shot, and gcframer adds the motion, fire, embers, captions, crossfades and grade.
+
+- **Shots are timeline markers.** A shot runs from its marker to the next one (the last to the scene's end frame) and is seen through the camera bound to its marker (Ctrl+B in the timeline), or the scene camera. Each marker carries its own camera move (push in, pull out, pan, rise, sink or custom zoom and pan), crossfade and caption.
+- **View layers become layers.** The first enabled view layer is the plate. Any other is rendered with a transparent background and composited over the fire and embers: put the people in one, with the rest of the set as a holdout, and they stand in front of the fire.
+- **Empties place the effects.** Mark an empty as a fire and/or embers (Add > gcframer Fire, or Object Properties > gcframer Effect). The add-on projects it into every shot's still: the empty marks the base, its size sets the height, and it is skipped in shots where it is behind the camera. Fire also makes the plate's light flicker.
+- **Three buttons** in Properties > Output > gcframer: *Render Stills* (16-bit PNG, one per shot and view layer, with the scene's view transform), *Contact Sheet* (start, middle and end of each shot, shown in an Image Editor) and *Render Video* (runs gcframer in the background with a progress bar; Esc cancels). *Write Timeline* saves `timeline.json` to edit or render by hand.
+
+gcframer runs as a separate program, so install it outside Blender (`pip install "gcframer[gpu]"`) and, if Blender doesn't find it on the PATH, set its path in the add-on's preferences (the `gcframer` program, or a Python interpreter that has it). Install the add-on from the release's `gcframer-blender-X.Y.Z.zip` (Edit > Preferences > Get Extensions > Install from Disk). It needs Blender 4.2 or newer. The add-on is GPL-3.0-or-later, like all Blender add-ons; gcframer itself stays MIT.
+
+Example scene, built by a script:
+
+```bash
+python examples/make_demo_assets.py                          # the flame frames
+blender -b --python examples/blender/campfire.py -- campfire.blend
+blender -b campfire.blend --python-expr "import bpy; bpy.ops.gcframer.render_stills(); bpy.ops.gcframer.render_video()"   # with the add-on installed; or open it and use the buttons
+```
+
 ## Blender workflow
 
 gcframer composites finished 2D images. It doesn't replace Blender's compositor or a 3D camera move, so plan the split like this:
 
 - **Export display-referred images.** Render to 8- or 16-bit PNG (or an image sequence of them) with the view transform you want, such as Standard (sRGB) or AgX, baked in. gcframer treats pixels as display-referred and outputs BT.709 video. Linear or HDR files (`.exr`, `.hdr`, float TIFF) are refused with an error rather than composited with the wrong colours.
 - **Camera moves are 2D.** A gcframer zoom or pan scales and crops a flat image. If foreground objects must shift in perspective against the background, render that move in Blender. For a cheaper approximation, render the depth planes as separate RGBA layers and give each its own `move`, so nearer layers travel further.
-- **No scene data or render passes.** gcframer doesn't read `.blend` files, camera data, Z-depth, Mist, Cryptomatte or Light Groups. Do pass-based work in Blender's compositor and export the result; use gcframer for what comes after: timing, camera moves on stills, fire, embers, text, grading and encoding.
+- **No render passes.** gcframer doesn't read Z-depth, Mist, Cryptomatte or Light Groups (the add-on only reads markers, cameras, view layers and empties). Do pass-based work in Blender's compositor and export the result; use gcframer for what comes after: timing, camera moves on stills, fire, embers, text, grading and encoding.
 - **Where it pays off.** Blender's GPU compositor speeds up node trees, but its Video Sequence Editor and encoding are slow at stacking 2D layers over hundreds of shots. That stage is what gcframer is for.
 
 ## How it works

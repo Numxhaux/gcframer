@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "gcframer"
+version = "0.3.0"
+name = "gcframer"
+tagline = "Turn shot stills into video: camera moves, fire, GPU grading"
+maintainer = "Vishal Ram K N"
+type = "add-on"
+website = "https://github.com/VishalRamKN/gcframer"
+tags = ["Render", "Sequencer", "Compositing"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Write stills, timeline and video; run the gcframer program"
