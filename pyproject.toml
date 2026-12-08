@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Turn stills, image sequences and video clips into finished video: camera moves, fire, embers, text, grading, composited on the GPU (CUDA) with NVENC output."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["numpy>=1.22", "opencv-python-headless>=4.6", "pyyaml>=6", "pillow>=10.1"]
 keywords = ["video", "compositing", "cuda", "gpu", "ken burns", "motion graphics", "nvenc"]
 classifiers = [
