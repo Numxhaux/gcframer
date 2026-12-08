@@ -24,10 +24,12 @@ col = ed.strips if hasattr(ed, "strips") else ed.sequences
 
 
 def effect(name, kind, channel, start, length, **inputs):
-    span = {"length": length} if bpy.app.version >= (4, 3) else {"frame_end": start + length}
     if inputs and not NEW:
         inputs = {"seq1": inputs["input1"], "seq2": inputs["input2"]}
-    return col.new_effect(name, kind, channel=channel, frame_start=start, **span, **inputs)
+    try:                                    # Blender 5: length; earlier: frame_end
+        return col.new_effect(name, kind, channel=channel, frame_start=start, length=length, **inputs)
+    except TypeError:
+        return col.new_effect(name, kind, channel=channel, frame_start=start, frame_end=start + length, **inputs)
 
 
 a = col.new_image("A", os.path.join(work, "a.png"), channel=1, frame_start=1)
