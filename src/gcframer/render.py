@@ -55,10 +55,30 @@ class Assets:
             self.used -= old.nbytes
 
 
+LINEAR_EXTS = (".exr", ".hdr", ".pfm")
+DISPLAY_HINT = ("gcframer expects display-referred 8- or 16-bit images (sRGB or AgX view transform baked in), "
+                "e.g. PNG; see 'Blender workflow' in the README")
+
+
+def unsupported_image(path: str) -> Optional[str]:
+    """Why `path` can't be used as an image layer, judging by its extension (None if it looks fine)."""
+    if path.lower().endswith(LINEAR_EXTS):
+        return f"{path}: linear/HDR images are not supported; {DISPLAY_HINT}"
+    return None
+
+
 def read_image(path: str, gray: bool = False) -> np.ndarray:
+    why = unsupported_image(path)
+    if why:
+        raise ValueError(why)
     a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if a is None:
+        import os
+        if os.path.exists(path):
+            raise ValueError(f"{path}: could not decode the image")
         raise FileNotFoundError(path)
+    if a.dtype not in (np.uint8, np.uint16):
+        raise ValueError(f"{path}: {a.dtype} pixels are not supported; {DISPLAY_HINT}")
     if gray:
         return a if a.ndim == 2 else a[..., 0]
     if a.ndim == 2:

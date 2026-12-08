@@ -23,7 +23,7 @@ from . import __version__
 from .backends import get_backend
 from .encode import Encoder, GPUEncoder, gpu_encoder_available
 from .video import probe
-from .render import Renderer
+from .render import Renderer, unsupported_image
 from .timeline import GroupLayer, ImageLayer, SpriteLayer, TextLayer, Timeline
 
 
@@ -130,6 +130,7 @@ def cmd_check(a):
                 walk(L.layers)
             elif isinstance(L, ImageLayer):
                 missing.extend(p for p in (L.sequence or [L.src]) if not os.path.exists(p))
+                missing.extend(filter(None, map(unsupported_image, L.sequence or [L.src])))
                 if L.video and os.path.exists(L.src):
                     try:
                         probe(L.src)
@@ -137,6 +138,7 @@ def cmd_check(a):
                         missing.append(f"{L.src} (unreadable: {e})")
             elif isinstance(L, SpriteLayer):
                 missing.extend(p for p in L.frames + ([L.mask] if L.mask else []) if not os.path.exists(p))
+                missing.extend(filter(None, map(unsupported_image, L.frames + ([L.mask] if L.mask else []))))
             elif isinstance(L, TextLayer) and L.font and not os.path.exists(L.font):
                 try:                                     # not a file: may still be a system font name
                     from PIL import ImageFont
@@ -147,7 +149,7 @@ def cmd_check(a):
         walk(s.layers)
     print(f"{len(tl.shots)} shots, {tl.duration:.2f} s, {tl.frame_count} frames at {tl.width}x{tl.height}@{tl.fps}")
     if missing:
-        print("missing files:\n  " + "\n  ".join(missing))
+        print("missing or unusable files:\n  " + "\n  ".join(missing))
         sys.exit(1)
     print("all files present")
 

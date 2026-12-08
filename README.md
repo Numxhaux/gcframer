@@ -59,6 +59,15 @@ frame = r.frame(120)                        # (H, W, 3) uint8 RGB numpy array
 gpu = r.frame_gpu(120)                      # the same frame as float32 0..1, still in GPU memory (CuPy)
 ```
 
+A timeline doesn't have to be a file. `Timeline` takes the same structure as a Python dict, so code can build one directly; relative paths are resolved against `base`:
+
+```python
+shots = [{"id": f"s{i}", "duration": 5, "transition": 1.0,
+          "move": {"zoom": [1.0, 1.15]},
+          "layers": [{"type": "image", "src": f"stills/{i:03d}.png"}]} for i in range(12)]
+tl = Timeline({"width": 1920, "height": 1080, "fps": 24, "audio": "narration.wav", "shots": shots}, base="project/")
+```
+
 `Renderer(..., overlay=fn)` calls `fn(shot, frame_index, rgb)` on every finished frame, for anything the layers don't cover. It runs on the host, so for text prefer the `text` layer, which is drawn once and blended on the GPU.
 
 ## Command line
@@ -68,7 +77,7 @@ gpu = r.frame_gpu(120)                      # the same frame as float32 0..1, st
 | `gcframer render TIMELINE -o out.mp4` | Render to H.264 (MP4), with the timeline's `audio` track if it has one |
 | `gcframer sheet TIMELINE -o sheet.png` | Contact sheet: start, middle and end frame of every shot |
 | `gcframer bench TIMELINE [--frames N]` | Compositing speed, without encoding |
-| `gcframer check TIMELINE` | Parse the timeline and list missing or unreadable files |
+| `gcframer check TIMELINE` | Parse the timeline and list missing, unreadable or unsupported (linear/HDR) files |
 
 Options for `render` (and, where they apply, `sheet` and `bench`):
 
@@ -162,6 +171,15 @@ Sprites and particles attach to the first image layer of their list, or to the o
 **Video clips.** An image layer whose `src` is a video file (`.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.mxf`) plays the clip from the shot's start at the clip's own frame rate, then holds its last frame unless `loop` is set. Clips with an alpha channel (ProRes 4444, VP9 WebM) are composited with their transparency. Limits: the clip's own audio is ignored (only the timeline's `audio` track is used), and clips with a variable frame rate, such as phone recordings, are timed by their average rate, so convert them to a constant rate first (`ffmpeg -i in.mp4 -fps_mode cfr -r 30 out.mp4`) if exact timing matters.
 
 Text sizes and offsets are fractions of the frame height. At the top level of a shot, text is composited after the grade, so grain and saturation don't touch it; set `graded: true` to put it under the grade, in list order. Inside a group, text is composited in place. Text crossfades and fades with its shot.
+
+## Blender workflow
+
+gcframer composites finished 2D images. It doesn't replace Blender's compositor or a 3D camera move, so plan the split like this:
+
+- **Export display-referred images.** Render to 8- or 16-bit PNG (or an image sequence of them) with the view transform you want, such as Standard (sRGB) or AgX, baked in. gcframer treats pixels as display-referred and outputs BT.709 video. Linear or HDR files (`.exr`, `.hdr`, float TIFF) are refused with an error rather than composited with the wrong colours.
+- **Camera moves are 2D.** A gcframer zoom or pan scales and crops a flat image. If foreground objects must shift in perspective against the background, render that move in Blender. For a cheaper approximation, render the depth planes as separate RGBA layers and give each its own `move`, so nearer layers travel further.
+- **No scene data or render passes.** gcframer doesn't read `.blend` files, camera data, Z-depth, Mist, Cryptomatte or Light Groups. Do pass-based work in Blender's compositor and export the result; use gcframer for what comes after: timing, camera moves on stills, fire, embers, text, grading and encoding.
+- **Where it pays off.** Blender's GPU compositor speeds up node trees, but its Video Sequence Editor and encoding are slow at stacking 2D layers over hundreds of shots. That stage is what gcframer is for.
 
 ## How it works
 

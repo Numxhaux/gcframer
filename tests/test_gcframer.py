@@ -286,6 +286,27 @@ def test_text_errors_and_check(tmp_path, capsys):
     assert "no_such_font.ttf" in capsys.readouterr().out
 
 
+def test_linear_and_float_images_rejected(tmp_path, capsys):
+    import cv2
+    import yaml
+    from gcframer.cli import main
+    from gcframer.render import read_image
+    (tmp_path / "plate.exr").write_bytes(b"not really an exr")
+    with pytest.raises(ValueError, match="Blender workflow"):
+        read_image(str(tmp_path / "plate.exr"))
+    cv2.imwrite(str(tmp_path / "float.tiff"), np.full((8, 8, 3), 0.5, np.float32))
+    with pytest.raises(ValueError, match="float32"):
+        read_image(str(tmp_path / "float.tiff"))
+    (tmp_path / "broken.png").write_bytes(b"not a png")
+    with pytest.raises(ValueError, match="could not decode"):
+        read_image(str(tmp_path / "broken.png"))
+    p = tmp_path / "t.yaml"
+    p.write_text(yaml.safe_dump({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "plate.exr"}]}]}))
+    with pytest.raises(SystemExit):
+        main(["check", str(p)])
+    assert "linear/HDR" in capsys.readouterr().out
+
+
 @needs_gpu
 def test_gpu_text_matches_cpu(tmp_path):
     for pos in ([0.5, 0.5], {"keys": [[0, [0.3, 0.4]], [2, [0.7, 0.6]]], "ease": "linear"}):   # still, then moving (sub-pixel)
