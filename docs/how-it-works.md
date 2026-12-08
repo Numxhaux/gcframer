@@ -1,0 +1,24 @@
+[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Command line and Python](cli.md) · [Blender add-on](blender.md) · **How it works**
+
+# How it works
+
+- **Warp kernel.** Affine resampling with OpenCV's Lanczos4, cubic and linear weights, and its border modes. Camera moves are axis-aligned, so the warp runs as two 1-D passes (8 + 8 taps instead of 64). Premultiplication happens per tap, so RGBA edges stay clean. Images stay in GPU memory in their file's 8/16-bit type, which takes a quarter of the space of float, and an LRU cache drops the least recently used.
+- **Fused per-pixel kernels.** Layer-over (clip, lift, gain, opacity, blend), grade (saturation and grain) and quantisation each run in one pass.
+- **Bounded effects.** Sprites, glow and particles are computed only inside their on-screen box. The glow box is aligned to the downscale grid, so the result is identical to a full-frame computation.
+- **Deterministic grain.** Grain comes from a counter-based hash, not RNG state, so the CPU and GPU produce the same noise and any frame can be rendered on its own.
+- **Text drawn once.** Each text layer is rasterised once with Pillow into four masks (backing, shadow, stroke, fill). The shadow blur and soft backing are part of that step, so each frame is one kernel pass over the text's box (about 0.2 ms for a two-line caption with all four masks). Moving text is shifted with sub-pixel accuracy.
+- **Video and sequences decoded ahead.** Video clips are decoded by ffmpeg in a background process, a few frames ahead of the renderer, so decoding overlaps with compositing (`--video-decode nvdec` uses the GPU's decoder instead). Image sequences are read by a small thread pool the same way. Frames are exact: a clip's frame *i* is shown from *i / fps*, with accurate seeks when the renderer jumps.
+- **Hidden layers skipped.** Layers fully covered by an opaque layer above them aren't composited.
+- **Sound mixed once.** All audio tracks are mixed by one ffmpeg filter graph (trims, delays, volume curves, fades, sidechain ducking) into a temporary WAV, cut to the rendered shots, then encoded to AAC with the video. A single plain soundtrack is used as it is.
+- **Encoding from GPU memory.** With the GPU backend, each finished frame is converted to NV12 (BT.709) by a CUDA kernel and handed to NVENC through [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) while the next frame composites; only the compressed stream leaves the GPU, and ffmpeg just writes the container and audio. Without it (CPU backend, `--no-gpu-encode`, or PyNvVideoCodec missing), frames are copied to pinned host buffers and piped to ffmpeg from a writer thread. Either way the output is BT.709, limited range, and tagged as such.
+
+The CPU backend is the reference implementation. The test suite checks the GPU kernels against it: warps against OpenCV and against an exact float64 Lanczos, plus noise, splats, blur, and whole frames, which must reach PSNR above 45 dB.
+
+## Development and tests
+
+```bash
+pip install -e ".[gpu,dev]"
+python examples/make_demo_assets.py
+pytest -q                 # GPU tests are skipped when CuPy or a GPU is missing
+GCFRAMER_BLENDER=/path/to/blender pytest -q tests/test_blender_addon.py   # the add-on, run inside Blender
+```

@@ -1,0 +1,46 @@
+[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · **Command line and Python** · [Blender add-on](blender.md) · [How it works](how-it-works.md)
+
+# Command line and Python
+
+| Command | What it does |
+|---|---|
+| `gcframer render TIMELINE -o out.mp4` | Render to H.264 (MP4) with AAC sound, mixed from the timeline's audio tracks |
+| `gcframer sheet TIMELINE -o sheet.png` | Contact sheet: start, middle and end frame of every shot |
+| `gcframer bench TIMELINE [--frames N]` | Compositing speed, without encoding |
+| `gcframer check TIMELINE` | Parse the timeline and list missing, unreadable or unsupported (linear/HDR) files |
+
+Options for `render` (and, where they apply, `sheet` and `bench`):
+
+| Option | Meaning |
+|---|---|
+| `--backend auto\|cpu\|gpu` | Compositing backend (`auto`: the GPU when CuPy and an NVIDIA GPU are present) |
+| `--codec auto\|nvenc\|x264` | Encoder (`auto`: NVENC when available, else x264) |
+| `--quality N` | NVENC `cq` or x264 `crf` (default 18 / 16; lower is better and bigger) |
+| `--no-gpu-encode` | With NVENC, copy frames to the host and encode through ffmpeg instead of straight from GPU memory |
+| `--video-decode cpu\|nvdec` | Decoder for video layers |
+| `--frames A:B` / `--shots ID,ID` | Render part of the timeline. The audio follows, in sync, joined across several shots |
+| `--no-audio` | Leave out all sound |
+| `-q` | No progress output |
+| `--progress-json` | Progress as JSON lines (`{"done", "total", "fps"}`), for tools that drive gcframer |
+
+## From Python
+
+```python
+from gcframer import Timeline, Renderer, get_backend
+
+tl = Timeline.load("timeline.yaml")
+r = Renderer(tl, get_backend("auto"))      # "gpu", "cpu" or "auto"
+frame = r.frame(120)                        # (H, W, 3) uint8 RGB numpy array
+gpu = r.frame_gpu(120)                      # the same frame as float32 0..1, still in GPU memory (CuPy)
+```
+
+A timeline doesn't have to be a file. `Timeline` takes the same structure as a Python dict, so code can build one directly; relative paths are resolved against `base`:
+
+```python
+shots = [{"id": f"s{i}", "duration": 5, "transition": 1.0,
+          "move": {"zoom": [1.0, 1.15]},
+          "layers": [{"type": "image", "src": f"stills/{i:03d}.png"}]} for i in range(12)]
+tl = Timeline({"width": 1920, "height": 1080, "fps": 24, "audio": "narration.wav", "shots": shots}, base="project/")
+```
+
+`Renderer(..., overlay=fn)` calls `fn(shot, frame_index, rgb)` on every finished frame, for anything the layers don't cover. It runs on the host, so for text prefer the `text` layer, which is drawn once and blended on the GPU.
