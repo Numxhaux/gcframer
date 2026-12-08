@@ -33,6 +33,11 @@ MOVES = {
     "SINK": ((1.1, 1.1), (0.0, -0.7), (0.0, 0.7)),
     "STATIC": ((1.0, 1.0), (0.0, 0.0), (0.0, 0.0)),
 }
+
+
+# "//" paths are fine; newer Blender versions show them in red unless the property says so
+REL = ({"PATH_SUPPORTS_BLEND_RELATIVE"} if "is_path_supports_blend_relative" in bpy.types.Property.bl_rna.properties
+       else set())
 FLICKER_WAVES = [[0.07, 11.0, 0.0], [0.05, 17.3, 1.0], [0.04, 6.1, 0.0]]
 
 
@@ -70,9 +75,9 @@ class GCF_LayerSettings(bpy.types.PropertyGroup):
 class GCF_EffectSettings(bpy.types.PropertyGroup):
     """Stored on each object; used on empties. The empty marks the base of the effect, its size the height."""
     fire: BoolProperty(name="Fire", default=False, description="Animated fire sprite at this empty")
-    frames: StringProperty(name="Frames", subtype="FILE_PATH", default="",
+    frames: StringProperty(name="Frames", subtype="FILE_PATH", options=REL, default="",
                            description="Folder of PNG frames, or a glob such as //fire/*.png (screen-blended)")
-    mask: StringProperty(name="Mask", subtype="FILE_PATH", default="", description="Optional ground mask image")
+    mask: StringProperty(name="Mask", subtype="FILE_PATH", options=REL, default="", description="Optional ground mask image")
     pivot: FloatVectorProperty(name="Pivot", size=2, default=(0.5, 0.96), min=0.0, max=1.0,
                                description="Point of the sprite placed on the empty (0.5, 1 = bottom centre)")
     loop_start: IntProperty(name="Loop Start", default=0, min=0, description="Frame the sprite loops back to")
@@ -91,11 +96,11 @@ class GCF_EffectSettings(bpy.types.PropertyGroup):
 
 
 class GCF_SceneSettings(bpy.types.PropertyGroup):
-    output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="//gcframer/")
+    output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", options=REL, default="//gcframer/")
     video_name: StringProperty(name="Video File", default="video.mp4")
     width: IntProperty(name="Width", default=1920, min=16, step=2)
     height: IntProperty(name="Height", default=1080, min=16, step=2)
-    audio: StringProperty(name="Audio", subtype="FILE_PATH", default="", description="Optional soundtrack")
+    audio: StringProperty(name="Audio", subtype="FILE_PATH", options=REL, default="", description="Optional soundtrack")
     fade_in: FloatProperty(name="Fade In", default=0.5, min=0.0, unit="TIME_ABSOLUTE")
     fade_out: FloatProperty(name="Fade Out", default=0.5, min=0.0, unit="TIME_ABSOLUTE")
     saturation: FloatProperty(name="Saturation", default=1.0, min=0.0, soft_max=2.0)
@@ -111,7 +116,7 @@ class GCF_SceneSettings(bpy.types.PropertyGroup):
 class GCF_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
     executable: StringProperty(
-        name="gcframer", subtype="FILE_PATH", default="",
+        name="gcframer", subtype="FILE_PATH", options=REL, default="",
         description="The gcframer program, or a Python interpreter that has gcframer installed. "
                     "Empty: find gcframer on the PATH")
 
@@ -403,6 +408,9 @@ class _RunGcframer:
     def finished(self, context, out):
         pass
 
+    def failed(self):
+        pass
+
     def execute(self, context):
         if JOB["proc"] is not None:
             self.report({"ERROR"}, "gcframer is already running")
@@ -419,6 +427,7 @@ class _RunGcframer:
             p = subprocess.run(cmd, capture_output=True, text=True)
             print(p.stdout[-4000:] + p.stderr[-4000:])
             if p.returncode:
+                self.failed()
                 self.report({"ERROR"}, _failure(p.stderr or p.stdout))
                 return {"CANCELLED"}
             self.finished(context, self.out)
@@ -433,8 +442,9 @@ class _RunGcframer:
 
     def modal(self, context, event):
         proc = JOB["proc"]
-        if event.type == "ESC" or JOB.get("cancel"):
+        if (event.type == "ESC" or JOB.get("cancel")) and proc.poll() is None:
             proc.terminate()
+            self.cancelled = True
         if event.type != "TIMER" and event.type != "ESC":
             return {"PASS_THROUGH"}
         while not self.q.empty():
@@ -451,6 +461,11 @@ class _RunGcframer:
             return {"PASS_THROUGH"}
         context.window_manager.event_timer_remove(self.timer)
         JOB.update(proc=None, cancel=False)
+        if getattr(self, "cancelled", False) or proc.returncode:
+            self.failed()
+        if getattr(self, "cancelled", False):
+            self.report({"WARNING"}, f"gcframer: {self.bl_label} cancelled")
+            return {"CANCELLED"}
         if proc.returncode:
             self.report({"ERROR"}, _failure("\n".join(JOB["lines"]), proc.returncode))
             return {"CANCELLED"}
@@ -466,10 +481,17 @@ class GCF_OT_render_video(_RunGcframer, bpy.types.Operator):
     def command(self, context, tl, out):
         g = context.scene.gcframer
         video = os.path.join(out, g.video_name or "video.mp4")
-        return ["render", tl, "-o", video, "--backend", g.backend.lower(), "--progress-json"], video
+        root, ext = os.path.splitext(video)
+        self.partial = f"{root}.partial{ext or '.mp4'}"     # replaces the video only when the render succeeds
+        return ["render", tl, "-o", self.partial, "--backend", g.backend.lower(), "--progress-json"], video
 
     def finished(self, context, out):
+        os.replace(self.partial, out)
         self.report({"INFO"}, f"gcframer: wrote {out}")
+
+    def failed(self):
+        if os.path.exists(self.partial):
+            os.remove(self.partial)
 
 
 class GCF_OT_preview_sheet(_RunGcframer, bpy.types.Operator):
@@ -489,14 +511,27 @@ class GCF_OT_preview_sheet(_RunGcframer, bpy.types.Operator):
         else:
             img.filepath = out
             img.reload()
-        shown = False
-        for area in (context.screen.areas if context.screen else []):
-            if area.type == "IMAGE_EDITOR":
-                area.spaces.active.image = img
-                shown = True
-                break
-        self.report({"INFO"}, "gcframer: contact sheet " + ("shown in the Image Editor" if shown else
-                                                            "loaded as image 'gcframer sheet' (open an Image Editor)"))
+        if not _show_image(context, img):
+            self.report({"INFO"}, "gcframer: contact sheet loaded as image 'gcframer sheet' (open an Image Editor)")
+
+
+def _show_image(context, img):
+    """Show img in an Image Editor of the current screen, or else in the render window."""
+    def find():
+        for win in context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "IMAGE_EDITOR":
+                    return area
+    area = next((a for a in (context.screen.areas if context.screen else []) if a.type == "IMAGE_EDITOR"), None)
+    if area is None and context.window is not None:
+        with context.temp_override(window=context.window):
+            bpy.ops.render.view_show("INVOKE_DEFAULT")       # the render window: a single Image Editor
+        area = find()
+    if area is None:
+        return False
+    area.spaces.active.image = img
+    area.tag_redraw()
+    return True
 
 
 class GCF_OT_cancel(bpy.types.Operator):
@@ -576,7 +611,7 @@ class GCF_PT_main(bpy.types.Panel):
             row.operator("gcframer.cancel", text="", icon="X")
         row = lay.row(align=True)
         row.operator("gcframer.render_stills", icon="RENDER_STILL")
-        row.prop(g, "skip_existing", text="", icon="FILE_TICK")
+        row.prop(g, "skip_existing", text="Keep Existing")
         row = lay.row(align=True)
         row.operator("gcframer.preview_sheet", icon="IMAGE_DATA")
         row.operator("gcframer.render_video", icon="RENDER_ANIMATION")
