@@ -1,4 +1,4 @@
-[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Command line and Python](cli.md) · [Blender add-on](blender.md) · **How it works**
+[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Colour and EXR](colour.md) · [Command line and Python](cli.md) · [Blender add-on](blender.md) · **How it works**
 
 # How it works
 
@@ -9,7 +9,8 @@
 - **Text drawn once.** Each text layer is rasterised once with Pillow into four masks (backing, shadow, stroke, fill). The shadow blur and soft backing are part of that step, so each frame is one kernel pass over the text's box (about 0.2 ms for a two-line caption with all four masks). Moving text is shifted with sub-pixel accuracy.
 - **Video and sequences decoded ahead.** Video clips are decoded by ffmpeg in a background process, a few frames ahead of the renderer, so decoding overlaps with compositing (`--video-decode nvdec` uses the GPU's decoder instead). Image sequences are read by a small thread pool the same way. Frames are exact: a clip's frame *i* is shown from *i / fps*, with accurate seeks when the renderer jumps.
 - **Hidden layers skipped.** Layers fully covered by an opaque layer above them aren't composited.
-- **Sound mixed once.** All audio tracks are mixed by one ffmpeg filter graph (trims, delays, volume curves, fades, sidechain ducking) into a temporary WAV, cut to the rendered shots, then encoded to AAC with the video. A single plain soundtrack is used as it is.
+- **Sound mixed once, deterministically.** ffmpeg only decodes each audio track (trimmed, looped); the trims, delays, volume curves, fades, the sidechain compressor that ducks music under the voice (10 ms windows, attack and release) and the sum are computed in numpy a second at a time, so the mix is identical on every run. It is written to a temporary WAV, cut to the rendered shots, then encoded to AAC with the video. A single plain soundtrack is used as it is.
+- **EXR converted on load.** A scene-linear EXR is read with OpenEXR, its alpha divided out, exposure applied, and passed through the view LUT (trilinear, a band of rows at a time) into 16-bit display values when it is loaded; after that it is cached and composited like a 16-bit PNG, so it costs nothing per frame.
 - **Encoding from GPU memory.** With the GPU backend, each finished frame is converted to NV12 (BT.709) by a CUDA kernel and handed to NVENC through [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) while the next frame composites; only the compressed stream leaves the GPU, and ffmpeg just writes the container and audio. Without it (CPU backend, `--no-gpu-encode`, or PyNvVideoCodec missing), frames are copied to pinned host buffers and piped to ffmpeg from a writer thread. Either way the output is BT.709, limited range, and tagged as such.
 
 The CPU backend is the reference implementation. The test suite checks the GPU kernels against it: warps against OpenCV and against an exact float64 Lanczos, plus noise, splats, blur, and whole frames, which must reach PSNR above 45 dB.
@@ -17,7 +18,7 @@ The CPU backend is the reference implementation. The test suite checks the GPU k
 ## Development and tests
 
 ```bash
-pip install -e ".[gpu,dev]"
+pip install -e ".[gpu,dev]"   # dev includes OpenEXR (Python 3.11+); the gcframer lut tests need ".[ocio]"
 python examples/make_demo_assets.py
 pytest -q                 # GPU tests are skipped when CuPy or a GPU is missing
 GCFRAMER_BLENDER=/path/to/blender pytest -q tests/test_blender_addon.py   # the add-on, run inside Blender

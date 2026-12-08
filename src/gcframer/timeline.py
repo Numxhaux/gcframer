@@ -190,6 +190,15 @@ class ImageLayer(Layer):
         self.has_lift = lf is not None
         self.gain = _anim(d, "gain", 1.0)
         self.flicker = Flicker.parse(d.get("flicker"))
+        first = (self.sequence or [self.src])[0]
+        self.is_exr = first.lower().endswith(".exr")
+        self.lut = os.path.join(base, d["lut"]) if d.get("lut") else None     # view LUT (EXR) or a grade (others)
+        self.exposure = float(d.get("exposure", 0.0))                         # stops, before the LUT (EXR only)
+        self.exr_layer = d.get("layer")                                       # EXR render layer / channel group
+        if (self.exposure or self.exr_layer) and not self.is_exr:
+            raise ValueError(f"layer {self.name or src!r}: exposure and layer are for EXR images")
+        if self.video and self.lut:
+            raise ValueError(f"layer {self.name or src!r}: lut is not supported on video layers")
         a = d.get("audio", False)               # a video's own sound: true, a volume, or a track dict without src
         if a is not False and a is not None:
             if not self.video:
@@ -202,6 +211,14 @@ class ImageLayer(Layer):
             self.audio = a
         else:
             self.audio = None
+
+
+    @property
+    def conv(self):
+        """How the file is turned into display pixels when loaded (None: as it is)."""
+        if self.lut is None and not self.is_exr:
+            return None
+        return (self.lut, self.exposure, self.exr_layer)
 
 
 class SpriteLayer(Layer):
@@ -412,6 +429,27 @@ class Timeline:
             if b.start < a.end - 1e-6:
                 raise ValueError(f"shots {a.id!r} and {b.id!r} overlap")
         self.audio_tracks = self._audio(d, base)
+        self.view_lut = os.path.join(base, d["view_lut"]) if d.get("view_lut") else None
+        for L in self._image_layers():
+            if L.is_exr and L.lut is None:
+                L.lut = self.view_lut
+                if L.lut is None:
+                    raise ValueError(f"layer {L.name or L.src!r}: an EXR is scene-linear and needs a view LUT: set "
+                                     "`lut` on the layer or `view_lut` on the timeline (the Blender add-on writes "
+                                     "one; or bake one with `gcframer lut`)")
+
+    def _image_layers(self):
+        out = []
+
+        def walk(layers):
+            for L in layers:
+                if isinstance(L, GroupLayer):
+                    walk(L.layers)
+                elif isinstance(L, ImageLayer):
+                    out.append(L)
+        for s in self.shots:
+            walk(s.layers)
+        return out
 
     def _audio(self, d, base):
         from .audio import AudioTrack

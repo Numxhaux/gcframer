@@ -1,4 +1,4 @@
-[README](../README.md) · **Timeline** · [Audio](audio.md) · [Command line and Python](cli.md) · [Blender add-on](blender.md) · [How it works](how-it-works.md)
+[README](../README.md) · **Timeline** · [Audio](audio.md) · [Colour and EXR](colour.md) · [Command line and Python](cli.md) · [Blender add-on](blender.md) · [How it works](how-it-works.md)
 
 # Timeline format
 
@@ -64,7 +64,7 @@ shots:
         layers: [...]
 ```
 
-**Shot reference.** `id`, `duration` (or `start` / `end`), `transition` (crossfade seconds), `fade_in` / `fade_out` / `fade_color`, `background` (colour under the layers), `move` {`zoom`, `pan`, `offset`, `ease`}, `wash` {`color`, `amount`}, `grade` (overrides the timeline's), `audio` (the shot's own tracks) and `layers`. Top level: `width`, `height`, `fps`, `grade` {`saturation`, `grain`, `grain_scale`, `seed`}, `audio` and `shots`.
+**Shot reference.** `id`, `duration` (or `start` / `end`), `transition` (crossfade seconds), `fade_in` / `fade_out` / `fade_color`, `background` (colour under the layers), `move` {`zoom`, `pan`, `offset`, `ease`}, `wash` {`color`, `amount`}, `grade` (overrides the timeline's), `audio` (the shot's own tracks) and `layers`. Top level: `width`, `height`, `fps`, `grade` {`saturation`, `grain`, `grain_scale`, `seed`}, `audio`, `view_lut` (for every EXR layer without its own `lut`) and `shots`.
 
 **Animated values.** Any numeric setting marked as animatable (`opacity`, `gain`, `height`, `anchor`, `density`, `color`, lift `k` and `tint`, wash `amount`, ...) can be a constant or `{keys: [[t, value], ...], ease: smooth|linear}`. Times are seconds from the shot's start.
 
@@ -72,7 +72,7 @@ shots:
 
 | Layer | Key settings |
 |---|---|
-| `image` | `src` (image, glob for a sequence, or video file), `video_start`, `speed`, `loop`, `audio` (a video's own sound), `fit` cover/contain, `move` (overrides the shot's move), `interp` lanczos/cubic/linear, `border` reflect/replicate/constant, `lift`, `gain`, `flicker`, `opacity`, `sequence_fps` |
+| `image` | `src` (image, glob for a sequence, or video file), `video_start`, `speed`, `loop`, `audio` (a video's own sound), `lut` (a view LUT for an EXR, or a `.cube` grade), `exposure` and `layer` (EXR only, see [Colour and EXR](colour.md)), `fit` cover/contain, `move` (overrides the shot's move), `interp` lanczos/cubic/linear, `border` reflect/replicate/constant, `lift`, `gain`, `flicker`, `opacity`, `sequence_fps` |
 | `sprite` | `frames`, `mask`, `fps`, `offset`, `loop_start`, `loop_blend`, `anchor`, `pivot`, `height`, `gamma`, `color`, `clip`, `glow`, `interp`, `attach` |
 | `particles` | `count`, `seed`, `density`, `anchor`, `scale`, `speed`, `rise`, `spread`, `wobble`, `twinkle`, `radius`, `min_radius`, `color`, `glow`, `attach` |
 | `group` | `layers`, `opacity`, `wipe` {`axis`, `position`, `softness`, `wobble`, `fill`, `invert`} |

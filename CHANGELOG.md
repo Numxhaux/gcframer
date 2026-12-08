@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+**Fixed**
+- Ducked music could drop out for the rest of the video once the voice track ended (about 1 render in 15 with `duck`, since 0.4.0): ffmpeg's sidechaincompress + amix graph lost the ducked track at random. Mixing is now done in numpy after ffmpeg decodes each track, and gives the same result on every run. The ducking compressor is gcframer's own: threshold, ratio, attack and release mean the same, but the amount of ducking for a given voice level differs a little from 0.4.0.
+
+**Added**
+- OpenEXR layers (`pip install "gcframer[exr]"`, Python 3.11+): scene-linear renders shown exactly as Blender shows them through a view LUT (`lut` on the layer or `view_lut` on the timeline), `exposure` in stops, `layer` for multilayer files; the depth pass is read too. Transparency is kept.
+- View LUTs: baked by the Blender add-on from the scene's colour management, or by `gcframer lut` from any OpenColorIO config (`pip install "gcframer[ocio]"`). Matches Blender's own output to 61–71 dB for AgX, Filmic and Standard.
+- Creative `.cube` LUTs on any image layer (`lut`).
+- Blender add-on: *Still Format: EXR* renders linear multilayer stills with the depth pass; the view transform, look and exposure can then change without rendering the stills again.
+
 ## 0.4.0
 
 **Fixed**

@@ -1,10 +1,12 @@
-[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Command line and Python](cli.md) · **Blender add-on** · [How it works](how-it-works.md)
+[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Colour and EXR](colour.md) · [Command line and Python](cli.md) · **Blender add-on** · [How it works](how-it-works.md)
 
 # Blender add-on
 
 The add-on in [`blender/`](https://github.com/VishalRamKN/gcframer/tree/main/blender) turns a Blender scene into a gcframer timeline and renders it, from one of two sources: shots set up with timeline markers (Blender renders one still per shot, gcframer adds the motion and effects), or the Video Sequence Editor's edit. It needs Blender 4.2 or newer.
 
 **Install.** gcframer runs as a separate program, so install it outside Blender (`pip install "gcframer[gpu]"`). Install the add-on from the release's `gcframer-blender-X.Y.Z.zip` (Edit > Preferences > Get Extensions > Install from Disk). If Blender doesn't find `gcframer` on the PATH, set its path in the add-on's preferences: the `gcframer` program, or a Python interpreter that has it (*Check gcframer* tests it). The add-on is GPL-3.0-or-later, like all Blender add-ons; gcframer itself stays MIT.
+
+*Still Format* (PNG or EXR) sets how the Markers source renders stills; see the Blender workflow below.
 
 **Buttons** (Properties > Output > gcframer):
 
@@ -51,7 +53,7 @@ Not carried over, with a warning in the status bar and the console: rotation, cr
 
 gcframer composites finished 2D images. It doesn't replace Blender's compositor or a 3D camera move, so plan the split like this:
 
-- **Export display-referred images.** Render to 8- or 16-bit PNG (or an image sequence of them) with the view transform you want, such as Standard (sRGB) or AgX, baked in. gcframer treats pixels as display-referred and outputs BT.709 video. Linear or HDR files (`.exr`, `.hdr`, float TIFF) are refused with an error rather than composited with the wrong colours.
+- **Stills: PNG or EXR.** With *Still Format: PNG*, Blender bakes its view transform (Standard, AgX, Filmic, ...) into 16-bit PNGs. With *EXR*, the stills stay scene-linear (with the depth pass), and the add-on bakes the scene's view transform, look, exposure and gamma into a view LUT every time it writes the timeline: change the look or exposure in Blender and re-render the video in seconds, without rendering the stills again. EXR needs `pip install "gcframer[exr]"`. Either way gcframer outputs BT.709 video; see [Colour and EXR](colour.md).
 - **Camera moves are 2D.** A gcframer zoom or pan scales and crops a flat image. If foreground objects must shift in perspective against the background, render that move in Blender. For a cheaper approximation, render the depth planes as separate RGBA layers and give each its own `move`, so nearer layers travel further.
 - **No render passes.** gcframer doesn't read Z-depth, Mist, Cryptomatte or Light Groups (the add-on reads markers, cameras, view layers, empties and sequencer strips). Do pass-based work in Blender's compositor and export the result; use gcframer for what comes after: timing, camera moves on stills, fire, embers, text, grading and encoding.
 - **Where it pays off.** Blender's GPU compositor speeds up node trees, but its Video Sequence Editor and encoding are slow at stacking 2D layers over hundreds of shots. That stage is what gcframer is for.

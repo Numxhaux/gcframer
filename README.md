@@ -28,6 +28,7 @@ Measured on a laptop: Intel Core i5-12450H (12 threads) and an RTX 3050 Laptop G
 ```bash
 pip install gcframer            # CPU only
 pip install "gcframer[gpu]"     # + CuPy, the CUDA runtime/NVRTC wheels and PyNvVideoCodec (no CUDA toolkit install needed)
+pip install "gcframer[gpu,exr]" # + OpenEXR, for scene-linear EXR renders (Python 3.11+)
 ```
 
 You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path. The first GPU render after installing is slower: CuPy compiles the CUDA kernels once and caches them.
@@ -82,6 +83,7 @@ shots:
 
 | | |
 |---|---|
+| [Colour and EXR](https://github.com/VishalRamKN/gcframer/blob/main/docs/colour.md) | Scene-linear EXR renders shown exactly as Blender shows them (view LUTs), exposure, creative `.cube` LUTs |
 | [Timeline format](https://github.com/VishalRamKN/gcframer/blob/main/docs/timeline.md) | Shots, layers (image, video, sprite, particles, text, group), camera moves, keyed values, grading |
 | [Audio](https://github.com/VishalRamKN/gcframer/blob/main/docs/audio.md) | Several tracks, music ducked under narration, shot sound effects, clips' own sound |
 | [Command line and Python](https://github.com/VishalRamKN/gcframer/blob/main/docs/cli.md) | `render`, `sheet`, `bench`, `check` and their options; the Python API |

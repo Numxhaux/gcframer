@@ -289,24 +289,122 @@ def test_text_errors_and_check(tmp_path, capsys):
 def test_linear_and_float_images_rejected(tmp_path, capsys):
     import cv2
     import yaml
-    from gcframer.cli import main
     from gcframer.render import read_image
-    (tmp_path / "plate.exr").write_bytes(b"not really an exr")
-    with pytest.raises(ValueError, match="Blender workflow"):
-        read_image(str(tmp_path / "plate.exr"))
+    (tmp_path / "plate.hdr").write_bytes(b"not really an hdr")
+    with pytest.raises(ValueError, match="other than OpenEXR"):
+        read_image(str(tmp_path / "plate.hdr"))
     cv2.imwrite(str(tmp_path / "float.tiff"), np.full((8, 8, 3), 0.5, np.float32))
     with pytest.raises(ValueError, match="float32"):
         read_image(str(tmp_path / "float.tiff"))
     (tmp_path / "broken.png").write_bytes(b"not a png")
     with pytest.raises(ValueError, match="could not decode"):
         read_image(str(tmp_path / "broken.png"))
-    p = tmp_path / "t.yaml"
-    p.write_text(yaml.safe_dump({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "plate.exr"}]}]}))
-    with pytest.raises(SystemExit):
-        main(["check", str(p)])
-    assert "linear/HDR" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="view LUT|OpenEXR"):          # an EXR without a view LUT
+        Timeline({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "plate.exr"}]}]},
+                 str(tmp_path))
+    with pytest.raises(ValueError, match="exposure and layer are for EXR"):
+        _solid(tmp_path / "grey.png", (100, 100, 100))
+        Timeline({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "image", "src": "grey.png",
+                                                                    "exposure": 1}]}]}, str(tmp_path))
 
 
+# ------------------------------------------------------------------------------------------------ EXR and LUTs
+
+def _write_exr(path, channels: dict):
+    OpenEXR = pytest.importorskip("OpenEXR")
+    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage}
+    with OpenEXR.File(header, {k: np.ascontiguousarray(v, np.float32) for k, v in channels.items()}) as f:
+        f.write(str(path))
+
+
+def _srgb(x):
+    x = np.clip(x, 0, 1)
+    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1 / 2.4) - 0.055)
+
+
+def _srgb_view_lut(path):
+    from gcframer.lut import HI, LO, save_view_lut, shaper_grid
+    lo, hi = LO, HI
+    x = shaper_grid()
+    r, g, b = np.meshgrid(x, x, x, indexing="ij")
+    save_view_lut(str(path), _srgb(np.stack([r, g, b], -1)), lo, hi)
+
+
+def test_exr_read_layers_and_depth(tmp_path):
+    from gcframer import exr
+    pytest.importorskip("OpenEXR")
+    rgba = np.random.default_rng(0).uniform(0, 2, (6, 8, 4)).astype(np.float32)
+    z = np.linspace(1, 9, 48, dtype=np.float32).reshape(6, 8)
+    _write_exr(tmp_path / "plain.exr", {"RGBA": rgba})
+    _write_exr(tmp_path / "multi.exr", {"ViewLayer.Combined": rgba, "ViewLayer.Depth.Z": z,     # Blender 4.x layout
+                                        "Foreground.Combined": rgba * 0.5})
+    ch = exr.read(str(tmp_path / "plain.exr"))
+    assert np.allclose(exr.color(ch), rgba) and exr.depth(ch) is None
+    ch = exr.read(str(tmp_path / "multi.exr"))
+    with pytest.raises(ValueError, match="several render layers .Foreground, ViewLayer.: set `layer`"):
+        exr.color(ch)
+    assert np.allclose(exr.color(ch, "ViewLayer"), rgba)
+    assert np.allclose(exr.color(ch, "Foreground"), rgba * 0.5)
+    _write_exr(tmp_path / "one.exr", {"ViewLayer.Combined": rgba, "ViewLayer.Depth.Z": z})
+    assert np.allclose(exr.color(exr.read(str(tmp_path / "one.exr"))), rgba)   # a single render layer: no need
+    assert np.allclose(exr.depth(ch, "ViewLayer"), z)
+    with pytest.raises(ValueError, match="no colour for layer 'Nope'"):
+        exr.color(ch, "Nope")
+
+
+def test_view_lut_matches_the_transform(tmp_path):
+    from gcframer.lut import load
+    _srgb_view_lut(tmp_path / "srgb.npz")
+    lut = load(str(tmp_path / "srgb.npz"))
+    x = np.random.default_rng(1).uniform(0, 1, (64, 64, 3)).astype(np.float32) ** 3      # mostly darks, like light
+    err = np.abs(lut.apply(x) - _srgb(x)).max()
+    assert err < 1.5 / 255, err                                                # well under one 8-bit level
+    assert np.allclose(lut.apply(np.zeros((1, 1, 3), np.float32)), 0, atol=1e-6)
+    assert np.allclose(lut.apply(np.full((1, 1, 3), 50.0, np.float32)), 1.0, atol=1e-6)     # highlights clip
+
+
+def test_cube_lut(tmp_path):
+    from gcframer.lut import load
+    n = 5
+    lines = ["TITLE \"swap red and blue, darken\"", f"LUT_3D_SIZE {n}"]
+    for b in range(n):                    # red changes fastest
+        for g in range(n):
+            for r in range(n):
+                lines.append(f"{b / (n - 1) * 0.5} {g / (n - 1) * 0.5} {r / (n - 1) * 0.5}")
+    (tmp_path / "swap.cube").write_text("\n".join(lines))
+    x = np.random.default_rng(2).uniform(0, 1, (8, 8, 3)).astype(np.float32)
+    assert np.allclose(load(str(tmp_path / "swap.cube")).apply(x), x[..., ::-1] * 0.5, atol=1e-5)
+    (tmp_path / "bad.cube").write_text("LUT_3D_SIZE 3\n0 0 0\n")
+    with pytest.raises(ValueError, match="expected 27 entries"):
+        load(str(tmp_path / "bad.cube"))
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+def test_exr_layer_renders_through_view_lut(tmp_path, backend):
+    if backend == "gpu" and GPU is None:
+        pytest.skip("no GPU")
+    pytest.importorskip("OpenEXR")
+    lin = np.zeros((36, 64, 4), np.float32)
+    lin[:, :32, :3], lin[:, 32:, :3] = 0.2, 4.0                  # a mid grey and a highlight above 1
+    lin[..., 3] = 1.0
+    lin[:18, :, :3] *= 0.5                                       # premultiplied: half-transparent top
+    lin[:18, :, 3] = 0.5
+    _write_exr(tmp_path / "plate.exr", {"RGBA": lin})
+    _srgb_view_lut(tmp_path / "view.npz")
+    _solid(tmp_path / "blue.png", (0, 0, 255))
+    tl = Timeline({"fps": 24, "width": 64, "height": 36, "view_lut": "view.npz", "shots": [
+        {"id": "a", "duration": 1, "layers": [{"type": "image", "src": "blue.png"},
+                                              {"type": "image", "src": "plate.exr", "interp": "linear"}]},
+        {"id": "b", "duration": 1, "layers": [{"type": "image", "src": "plate.exr", "exposure": -1,
+                                               "interp": "linear"}]}]}, str(tmp_path))
+    r = Renderer(tl, get_backend(backend))
+    f = r.frame(0).astype(float)
+    grey = _srgb(0.2) * 255
+    assert abs(f[30, 10, 0] - grey) < 1.5 and abs(f[30, 50, 0] - 255) < 1      # opaque bottom: grey, clipped white
+    expect = 0.5 * grey                                         # half-transparent over blue (straight alpha)
+    assert abs(f[5, 10, 0] - expect) < 2 and abs(f[5, 10, 2] - (0.5 * grey + 0.5 * 255)) < 2, f[5, 10]
+    g = r.frame(30).astype(float)                                # exposure -1: half the light
+    assert abs(g[30, 10, 0] - _srgb(0.1) * 255) < 1.5, g[30, 10]
 @needs_gpu
 def test_gpu_text_matches_cpu(tmp_path):
     for pos in ([0.5, 0.5], {"keys": [[0, [0.3, 0.4]], [2, [0.7, 0.6]]], "ease": "linear"}):   # still, then moving (sub-pixel)
@@ -653,3 +751,17 @@ def test_move_offset_and_transparent_border(tmp_path, backend):
          "move": {"offset": [[0.5, 0], [0.5, 0]]}}]}]}, str(tmp_path))
     f = Renderer(tl, get_backend(backend)).frame(0)
     assert (f[18, 8] == [0, 0, 255]).all() and (f[18, 56] == [255, 0, 0]).all()   # shifted right; blue shows left
+
+
+def test_cli_lut_from_ocio(tmp_path):
+    """gcframer lut bakes a view LUT from an OpenColorIO config (here OCIO's built-in CG config)."""
+    pytest.importorskip("PyOpenColorIO")
+    from gcframer.cli import main
+    from gcframer.lut import load
+    out = tmp_path / "v.npz"
+    main(["lut", "-o", str(out), "--config", "ocio://cg-config-latest", "--display", "sRGB - Display",
+          "--view", "Un-tone-mapped", "--source", "Linear Rec.709 (sRGB)"])
+    lut = load(str(out))
+    x = np.random.default_rng(3).uniform(0, 1, (32, 32, 3)).astype(np.float32) ** 2.2
+    err = np.abs(lut.apply(x) - _srgb(x)).max()            # un-tone-mapped sRGB from linear Rec.709: the sRGB curve
+    assert err < 2 / 255, err

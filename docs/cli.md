@@ -1,4 +1,4 @@
-[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · **Command line and Python** · [Blender add-on](blender.md) · [How it works](how-it-works.md)
+[README](../README.md) · [Timeline](timeline.md) · [Audio](audio.md) · [Colour and EXR](colour.md) · **Command line and Python** · [Blender add-on](blender.md) · [How it works](how-it-works.md)
 
 # Command line and Python
 
@@ -7,7 +7,8 @@
 | `gcframer render TIMELINE -o out.mp4` | Render to H.264 (MP4) with AAC sound, mixed from the timeline's audio tracks |
 | `gcframer sheet TIMELINE -o sheet.png` | Contact sheet: start, middle and end frame of every shot |
 | `gcframer bench TIMELINE [--frames N]` | Compositing speed, without encoding |
-| `gcframer check TIMELINE` | Parse the timeline and list missing, unreadable or unsupported (linear/HDR) files |
+| `gcframer check TIMELINE` | Parse the timeline and list missing, unreadable or unsupported files (e.g. an EXR without a view LUT) |
+| `gcframer lut -o view.npz --config config.ocio --view AgX` | Bake a view LUT for EXR layers from an OpenColorIO config (see [Colour and EXR](colour.md)) |
 
 Options for `render` (and, where they apply, `sheet` and `bench`):
 

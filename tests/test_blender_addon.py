@@ -67,6 +67,30 @@ def test_blender_sequencer(tmp_path):
     assert os.path.getsize(mix) > 1000
 
 
+@pytest.mark.skipif(not BLENDER, reason="Blender not found (set GCFRAMER_BLENDER)")
+def test_blender_exr_stills_match_png(tmp_path):
+    """EXR stills through the view LUT baked from the scene must give the frames PNG stills give."""
+    pytest.importorskip("OpenEXR")
+    from gcframer import Renderer, Timeline, get_backend
+    from gcframer import exr
+    parent = tmp_path / "addon"
+    parent.mkdir()
+    os.symlink(os.path.join(ROOT, "blender"), parent / "gcframer_addon")
+    p = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python",
+                        os.path.join(ROOT, "tests", "blender", "exr_check.py"), "--", str(parent), str(tmp_path)],
+                       capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0 and "EXR CHECK OK" in p.stdout, p.stdout[-3000:] + p.stderr[-3000:]
+    ch = exr.read(str(tmp_path / "exr" / "stills" / "A__ViewLayer.exr"))
+    z = exr.depth(ch)
+    assert z is not None and z.shape == (180, 320) and 1 < float(z.min()) < 100          # the depth pass is there
+    assert float(exr.color(ch)[..., :3].max()) > 1.0                                    # and highlights above 1
+    frames = [Renderer(Timeline.load(str(tmp_path / f / "timeline.json")), get_backend("cpu")).frame(0)
+              for f in ("png", "exr")]
+    db = _psnr(frames[0], frames[1])
+    print(f"EXR vs PNG stills: {db:.1f} dB")
+    assert db > 50, f"EXR vs PNG stills: {db:.1f} dB"
+
+
 def test_addon_version_matches_package():
     tomllib = pytest.importorskip("tomllib")          # Python 3.11+
     import gcframer

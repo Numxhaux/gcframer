@@ -26,7 +26,9 @@ Issues = "https://github.com/VishalRamKN/gcframer/issues"
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x>=14", "cuda-toolkit[cudart,nvrtc]==12.*", "PyNvVideoCodec>=2.2"]
-dev = ["pytest>=7"]
+exr = ["OpenEXR>=3.2; python_version >= '3.11'"]
+ocio = ["opencolorio>=2.2"]
+dev = ["pytest>=7", "OpenEXR>=3.2; python_version >= '3.11'", "opencolorio>=2.2; python_version < '3.15'"]
 
 [project.scripts]
 gcframer = "gcframer.cli:main"

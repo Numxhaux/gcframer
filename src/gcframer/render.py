@@ -26,23 +26,23 @@ class Assets:
         self._pool = None
         self._pending: dict = {}
 
-    def preload(self, paths, premultiply: bool = True, gray: bool = False):
+    def preload(self, paths, premultiply: bool = True, gray: bool = False, conv=None):
         """Start decoding files in background threads (image sequences: the frames coming up next)."""
         for path in paths:
-            key = (path, premultiply, gray)
+            key = (path, premultiply, gray, conv)
             if key in self.cache or key in self._pending:
                 continue
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="decode")
-            self._pending[key] = self._pool.submit(read_image, path, gray)
+            self._pending[key] = self._pool.submit(read_image, path, gray, conv)
 
-    def get(self, path: str, premultiply: bool = True, gray: bool = False):
-        key = (path, premultiply, gray)
+    def get(self, path: str, premultiply: bool = True, gray: bool = False, conv=None):
+        key = (path, premultiply, gray, conv)
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
         fut = self._pending.pop(key, None)
-        arr = fut.result() if fut is not None else read_image(path, gray)
+        arr = fut.result() if fut is not None else read_image(path, gray, conv)
         img = self.be.image(arr, premultiply)
         self.put(key, img)
         return img
@@ -55,22 +55,50 @@ class Assets:
             self.used -= old.nbytes
 
 
-LINEAR_EXTS = (".exr", ".hdr", ".pfm")
+LINEAR_EXTS = (".hdr", ".pfm")
 DISPLAY_HINT = ("gcframer expects display-referred 8- or 16-bit images (sRGB or AgX view transform baked in), "
-                "e.g. PNG; see 'Blender workflow' in the README")
+                "e.g. PNG, or OpenEXR with a view LUT; see docs/blender.md")
 
 
-def unsupported_image(path: str) -> Optional[str]:
+def unsupported_image(path: str, has_lut: bool = True) -> Optional[str]:
     """Why `path` can't be used as an image layer, judging by its extension (None if it looks fine)."""
-    if path.lower().endswith(LINEAR_EXTS):
-        return f"{path}: linear/HDR images are not supported; {DISPLAY_HINT}"
+    p = path.lower()
+    if p.endswith(LINEAR_EXTS):
+        return f"{path}: linear/HDR images other than OpenEXR are not supported; {DISPLAY_HINT}"
+    if p.endswith(".exr"):
+        from . import exr
+        if not exr.available():
+            return f"{path}: {exr.HINT}"
+        if not has_lut:
+            return (f"{path}: an EXR is scene-linear and needs a view LUT to look right: set `lut` on the layer "
+                    "or `view_lut` on the timeline (the Blender add-on writes one; or bake one with `gcframer lut`)")
     return None
 
 
-def read_image(path: str, gray: bool = False) -> np.ndarray:
-    why = unsupported_image(path)
+def read_image(path: str, gray: bool = False, conv=None) -> np.ndarray:
+    """An image file as RGB(A) (or gray) uint8/uint16. conv = (lut path or None, exposure, EXR layer or None):
+    an EXR goes through exposure and the view LUT; any other image through the LUT (a display-to-display grade)."""
+    lut_path, exposure, layer = conv or (None, 0.0, None)
+    why = unsupported_image(path, has_lut=lut_path is not None)
     if why:
         raise ValueError(why)
+    if path.lower().endswith(".exr"):
+        from . import exr
+        from .lut import load as load_lut
+        rgba = exr.color(exr.read(path), layer, path)
+        out = exr.to_display(rgba, load_lut(lut_path), exposure)
+        return out[..., 0] if gray else out
+    a = _read_display(path, gray)
+    if lut_path:
+        from .lut import load as load_lut
+        one = np.float32(np.iinfo(a.dtype).max)
+        rgb = load_lut(lut_path).apply(a[..., :3].astype(np.float32) / one)
+        a = np.concatenate([np.round(np.clip(rgb, 0, 1) * 65535).astype(np.uint16),
+                            (a[..., 3:].astype(np.float32) / one * 65535).round().astype(np.uint16)], axis=-1)
+    return a
+
+
+def _read_display(path: str, gray: bool = False) -> np.ndarray:
     a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if a is None:
         import os
@@ -308,7 +336,7 @@ class Renderer:
             if L.video:
                 return self._reader(L).channels == 3
             path = self._sequence_path(L, lt) if L.sequence else L.src
-            return self.assets.get(path, premultiply=True).shape[2] == 3
+            return self.assets.get(path, premultiply=True, conv=L.conv).shape[2] == 3
         if isinstance(L, GroupLayer):
             return L.wipe is None and bool(L.layers) and self._covers(L.layers[0], s, lt)
         return False
@@ -397,10 +425,10 @@ class Renderer:
         if L.sequence:
             path = self._sequence_path(L, lt)
             ahead = {self._sequence_path(L, lt + k / self.tl.fps) for k in range(1, 7)} - {path}
-            self.assets.preload(sorted(ahead))
+            self.assets.preload(sorted(ahead), conv=L.conv)
         else:
             path = L.src
-        return path, self.assets.get(path, premultiply=True)
+        return (path if L.conv is None else (path,) + L.conv), self.assets.get(path, premultiply=True, conv=L.conv)
 
     # ------------------------------------------------------------------ layers
     def _image(self, B, L: ImageLayer, path, img, M, lt, t, op):

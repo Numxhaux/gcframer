@@ -122,6 +122,11 @@ class GCF_SceneSettings(bpy.types.PropertyGroup):
     grain_scale: IntProperty(name="Grain Size", default=2, min=1, max=8)
     backend: EnumProperty(name="Backend", default="AUTO", items=[
         ("AUTO", "Auto", "GPU when available"), ("GPU", "GPU", "CUDA"), ("CPU", "CPU", "")])
+    still_format: EnumProperty(name="Still Format", default="PNG", items=[
+        ("PNG", "PNG", "16-bit PNG with the scene's view transform baked in"),
+        ("EXR", "EXR", "Linear multilayer EXR with the depth pass; gcframer applies the scene's view transform "
+                       "(baked into a view LUT when the timeline is written), so the view, look and exposure can "
+                       "change without rendering the stills again. Needs gcframer[exr]")])
     skip_existing: BoolProperty(name="Keep Existing Stills", default=False,
                                 description="Don't re-render stills that already exist (resume an interrupted run)")
     shot_index: IntProperty(default=0)
@@ -212,8 +217,50 @@ def layer_roles(scene):
     return [(plate, "PLATE")] + [(vl, "OVERLAY") for vl in used if vl is not plate]
 
 
-def still_path(out, shot, view_layer):
-    return os.path.join(out, "stills", f"{shot.id}__{_safe(view_layer.name)}.png")
+def still_path(out, shot, view_layer, fmt="PNG"):
+    return os.path.join(out, "stills", f"{shot.id}__{_safe(view_layer.name)}.{fmt.lower()}")
+
+
+def ocio_config():
+    """Blender's OpenColorIO config (or $OCIO, which Blender uses instead when it is set)."""
+    if os.environ.get("OCIO"):
+        return os.environ["OCIO"]
+    path = os.path.join(bpy.utils.system_resource("DATAFILES"), "colormanagement", "config.ocio")
+    if not os.path.exists(path):
+        raise RuntimeError(f"Blender's colour configuration was not found ({path})")
+    return path
+
+
+VIEW_LO, VIEW_HI, VIEW_N = -14.0, 8.4, 65         # gcframer's view LUT grid (one entry on exactly 1.0)
+
+
+def bake_view_lut(scene, path, report=print):
+    """The scene's colour management (view transform, look, exposure, gamma, display) as a gcframer view LUT."""
+    import numpy as np
+    import PyOpenColorIO as OCIO
+    vs, ds = scene.view_settings, scene.display_settings
+    if vs.use_curve_mapping:
+        report("gcframer: the view's curve mapping is left out of the view LUT")
+    cfg = OCIO.Config.CreateFromFile(ocio_config())
+    pipe = OCIO.LegacyViewingPipeline()
+    pipe.setDisplayViewTransform(OCIO.DisplayViewTransform(
+        src=cfg.getColorSpace(OCIO.ROLE_SCENE_LINEAR).getName(), display=ds.display_device, view=vs.view_transform))
+    if vs.look not in ("None", ""):
+        pipe.setLooksOverrideEnabled(True)
+        pipe.setLooksOverride(vs.look)
+    if vs.exposure:
+        m = 2.0 ** vs.exposure
+        pipe.setLinearCC(OCIO.MatrixTransform([m, 0, 0, 0, 0, m, 0, 0, 0, 0, m, 0, 0, 0, 0, 1]))
+    if vs.gamma != 1.0:
+        gm = 1.0 / vs.gamma
+        pipe.setDisplayCC(OCIO.ExponentTransform([gm, gm, gm, 1.0]))
+    proc = pipe.getProcessor(cfg).getDefaultCPUProcessor()
+    x = (2.0 ** np.linspace(VIEW_LO, VIEW_HI, VIEW_N) - 2.0 ** VIEW_LO).astype(np.float32)
+    r, g, b = np.meshgrid(x, x, x, indexing="ij")
+    grid = np.ascontiguousarray(np.stack([r, g, b], -1).reshape(-1, 3), np.float32)
+    proc.applyRGB(grid)
+    np.savez_compressed(path, lut=grid.reshape(VIEW_N, VIEW_N, VIEW_N, 3), shaper=np.array([VIEW_LO, VIEW_HI]))
+    return path
 
 
 def project(scene, cam, obj):
@@ -283,7 +330,7 @@ def build_timeline(scene, shots=None, report=print):
             s = sh.settings
             scene.camera = sh.camera
             scene.frame_set(sh.still_frame)
-            plate = {"type": "image", "name": "plate", "src": still_path(out, sh, roles[0][0])}
+            plate = {"type": "image", "name": "plate", "src": still_path(out, sh, roles[0][0], g.still_format)}
             layers, flicker = [plate], 0.0
             for o in effects:
                 pr = project(scene, sh.camera, o)
@@ -308,7 +355,8 @@ def build_timeline(scene, shots=None, report=print):
                                    "color": list(e.ember_color), "seed": 5 + i})
             if flicker > 0:
                 plate["flicker"] = {"depth": flicker, "waves": FLICKER_WAVES}
-            layers += [{"type": "image", "name": vl.name, "src": still_path(out, sh, vl)} for vl, _ in roles[1:]]
+            layers += [{"type": "image", "name": vl.name, "src": still_path(out, sh, vl, g.still_format)}
+                       for vl, _ in roles[1:]]
             if s.caption.strip():
                 layers.append({"type": "text", "text": s.caption.replace("\\n", "\n"), "size": 0.045,
                                "position": [0.5, 0.92], "anchor": [0.5, 1.0], "fade": 0.5,
@@ -334,6 +382,9 @@ def build_timeline(scene, shots=None, report=print):
           "grade": _grade(g), "shots": tl_shots}
     if g.audio:
         tl["audio"] = os.path.abspath(bpy.path.abspath(g.audio))
+    if g.still_format == "EXR":
+        os.makedirs(out, exist_ok=True)
+        tl["view_lut"] = bake_view_lut(scene, os.path.join(out, "view_lut.npz"), report)
     return tl
 
 
@@ -396,22 +447,33 @@ def render_stills(context, report=print):
     shots, roles = collect_shots(scene), layer_roles(scene)
     os.makedirs(os.path.join(out, "stills"), exist_ok=True)
     r, im = scene.render, scene.render.image_settings
+    exr = g.still_format == "EXR"
     keep = dict(camera=scene.camera, frame=scene.frame_current, film=r.film_transparent, path=r.filepath,
-                fmt=im.file_format, mode=im.color_mode, depth=im.color_depth,
-                use={vl.name: vl.use for vl in scene.view_layers})
+                media=getattr(im, "media_type", None), fmt=im.file_format, mode=im.color_mode,
+                depth=im.color_depth, codec=im.exr_codec, use={vl.name: vl.use for vl in scene.view_layers},
+                z={vl.name: vl.use_pass_z for vl in scene.view_layers})
     jobs = [(sh, vl, role) for sh in shots for vl, role in roles
-            if not (g.skip_existing and os.path.exists(still_path(out, sh, vl)))]
+            if not (g.skip_existing and os.path.exists(still_path(out, sh, vl, g.still_format)))]
     wm = context.window_manager
     wm.progress_begin(0, max(len(jobs), 1))
     try:
-        im.file_format, im.color_mode, im.color_depth = "PNG", "RGBA", "16"
+        if exr:                       # linear, full float, lossless; Blender 5 picks multilayer by media type
+            if hasattr(im, "media_type"):
+                im.media_type = "MULTI_LAYER_IMAGE"
+            im.file_format, im.color_mode, im.color_depth, im.exr_codec = "OPEN_EXR_MULTILAYER", "RGBA", "32", "ZIP"
+        else:
+            if hasattr(im, "media_type"):
+                im.media_type = "IMAGE"
+            im.file_format, im.color_mode, im.color_depth = "PNG", "RGBA", "16"
         for k, (sh, vl, role) in enumerate(jobs):
             scene.camera = sh.camera
             scene.frame_set(sh.still_frame)
             for v in scene.view_layers:
                 v.use = v == vl
+            if exr:
+                vl.use_pass_z = True                          # depth, for 3D camera moves
             r.film_transparent = role == "OVERLAY"
-            r.filepath = still_path(out, sh, vl)
+            r.filepath = still_path(out, sh, vl, g.still_format)
             report(f"gcframer: still {k + 1}/{len(jobs)}: shot {sh.id}, layer {vl.name}, frame {sh.still_frame}")
             bpy.ops.render.render(write_still=True)
             wm.progress_update(k + 1)
@@ -419,8 +481,12 @@ def render_stills(context, report=print):
         wm.progress_end()
         for v in scene.view_layers:
             v.use = keep["use"].get(v.name, v.use)
+            v.use_pass_z = keep["z"].get(v.name, v.use_pass_z)
         r.film_transparent, r.filepath = keep["film"], keep["path"]
+        if keep["media"] is not None:
+            im.media_type = keep["media"]
         im.file_format, im.color_mode, im.color_depth = keep["fmt"], keep["mode"], keep["depth"]
+        im.exr_codec = keep["codec"]
         scene.camera = keep["camera"]
         scene.frame_set(keep["frame"])
     return len(jobs)
@@ -676,6 +742,9 @@ class GCF_PT_main(bpy.types.Panel):
         lay.prop(g, "video_name")
         lay.prop(g, "audio")
         lay.prop(g, "backend")
+        row = lay.row()
+        row.active = g.source == "MARKERS"
+        row.prop(g, "still_format")
         lay.use_property_split = False
         if JOB["proc"] is not None:
             f = JOB["done"] / JOB["total"] if JOB["total"] else 0.0

@@ -4,6 +4,7 @@
   gcframer sheet  TIMELINE -o sheet.png [--shots ...]     start / middle / end frame of every shot
   gcframer bench  TIMELINE [--frames N] [--backend ...]   compositing speed, no encoding
   gcframer check  TIMELINE                                parse and report shots, frames, missing files
+  gcframer lut    -o view.npz --config config.ocio --view AgX   bake a view LUT for EXR layers (needs OpenColorIO)
 
 On the GPU backend, render encodes with NVENC straight from GPU memory when PyNvVideoCodec is installed
 (--no-gpu-encode: copy frames to the host and encode through ffmpeg instead). Video layers decode with ffmpeg
@@ -148,7 +149,9 @@ def cmd_check(a):
                 walk(L.layers)
             elif isinstance(L, ImageLayer):
                 missing.extend(p for p in (L.sequence or [L.src]) if not os.path.exists(p))
-                missing.extend(filter(None, map(unsupported_image, L.sequence or [L.src])))
+                missing.extend(filter(None, (unsupported_image(p, L.lut is not None) for p in (L.sequence or [L.src]))))
+                if L.lut and not os.path.exists(L.lut) and L.lut not in missing:
+                    missing.append(L.lut)
                 if L.video and os.path.exists(L.src):
                     try:
                         probe(L.src)
@@ -173,6 +176,20 @@ def cmd_check(a):
         print("missing or unusable files:\n  " + "\n  ".join(missing))
         sys.exit(1)
     print("all files present")
+
+
+def cmd_lut(a):
+    from .lut import HI, LO, bake_ocio, save_view_lut
+    try:
+        import PyOpenColorIO  # noqa: F401
+    except ImportError:
+        raise SystemExit('gcframer lut needs OpenColorIO: pip install "gcframer[ocio]"')
+    if not a.config and not os.environ.get("OCIO"):
+        raise SystemExit("give --config (an OpenColorIO config.ocio) or set $OCIO")
+    table = bake_ocio(a.config, a.display, a.view, a.look, a.exposure, a.gamma, a.source)
+    save_view_lut(a.output, table, LO, HI)
+    print(f"wrote {a.output}: {a.display} / {a.view}" + (f" / {a.look}" if a.look else "")
+          + (f", exposure {a.exposure:+g}" if a.exposure else "") + (f", gamma {a.gamma:g}" if a.gamma != 1 else ""))
 
 
 def main(argv=None):
@@ -215,6 +232,18 @@ def main(argv=None):
     sp = sub.add_parser("check", help="validate a timeline")
     sp.add_argument("timeline")
     sp.set_defaults(fn=cmd_check)
+
+    sp = sub.add_parser("lut", help="bake a view LUT (scene-linear EXR -> display) from an OpenColorIO config")
+    sp.add_argument("-o", "--output", required=True, help="the view LUT to write (.npz)")
+    sp.add_argument("--config", help="config.ocio (default: $OCIO). Blender's is <blender>/<version>/datafiles/"
+                                     "colormanagement/config.ocio")
+    sp.add_argument("--display", default="sRGB")
+    sp.add_argument("--view", default="Standard", help='e.g. "AgX", "Filmic", "Standard"')
+    sp.add_argument("--look", default=None, help='e.g. "AgX - Punchy"')
+    sp.add_argument("--exposure", type=float, default=0.0, help="stops")
+    sp.add_argument("--gamma", type=float, default=1.0)
+    sp.add_argument("--source", default=None, help="input colour space (default: the config's scene_linear)")
+    sp.set_defaults(fn=cmd_lut)
 
     a = p.parse_args(argv)
     a.fn(a)
