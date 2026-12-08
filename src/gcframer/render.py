@@ -1,5 +1,6 @@
-"""Frame renderer: timeline + backend -> 8-bit RGB frames. The per-pixel arithmetic is written once
-with `xp` (numpy on the CPU backend, cupy on the GPU backend)."""
+"""Frame renderer: timeline + backend -> 8-bit RGB frames on the host (Renderer.frame), or float frames left in
+GPU memory for encoding there (Renderer.frame_gpu). The per-pixel arithmetic is written once with `xp` (numpy on
+the CPU backend, cupy on the GPU backend)."""
 from __future__ import annotations
 
 from collections import OrderedDict

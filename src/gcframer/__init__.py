@@ -2,7 +2,9 @@
 
     from gcframer import Timeline, Renderer, get_backend
     tl = Timeline.load("timeline.yaml")
-    frame = Renderer(tl, get_backend("auto")).frame(0)   # (H, W, 3) uint8 RGB
+    r = Renderer(tl, get_backend("auto"))
+    frame = r.frame(0)          # (H, W, 3) uint8 RGB numpy array (a copy you can keep)
+    gpu = r.frame_gpu(0)        # float32 0..1, still in GPU memory on the GPU backend
 """
 __version__ = "0.2.0"
 

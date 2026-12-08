@@ -3,7 +3,8 @@ plus `xp` (numpy or cupy) for the per-pixel arithmetic the renderer writes once 
 
 CPU: numpy + OpenCV. The reference, and the fallback when there is no NVIDIA GPU.
 GPU: CuPy + custom CUDA kernels (affine warp with OpenCV's Lanczos4 / cubic / linear weights,
-     particle splatting). Images stay on the GPU; only the finished 8-bit frame comes back.
+     particle splatting). Images stay on the GPU; only the finished 8-bit frame comes back, and not even that
+     when the frame is encoded straight from GPU memory (encode.GPUEncoder).
 """
 from __future__ import annotations
 

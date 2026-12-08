@@ -21,6 +21,7 @@ import yaml
 from PIL import Image, ImageDraw, ImageFont
 
 from gcframer import Renderer, Timeline, get_backend
+from gcframer.encode import Encoder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H, FPS = 1920, 1080, 24
@@ -182,12 +183,10 @@ def main():
              "gpu_how": "CuPy + custom CUDA kernels"}
 
     video = build_up_frames() + race(frames, times, names) + end_card(times, names, f1 - f0)
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-                          "-i", "-", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", a.output], stdin=subprocess.PIPE)
+    enc = Encoder(a.output, W, H, FPS, "x264", quality=14)
     for f in video:
-        p.stdin.write(np.ascontiguousarray(f).tobytes())
-    p.stdin.close()
-    p.wait()
+        enc.write(np.ascontiguousarray(f))
+    enc.close()
     print(f"wrote {a.output} ({len(video) / FPS:.1f} s)")
     if a.webp:
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", a.output, "-vf", "fps=12,scale=800:-1:flags=lanczos",

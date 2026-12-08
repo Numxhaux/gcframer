@@ -5,7 +5,9 @@
   gcframer bench  TIMELINE [--frames N] [--backend ...]   compositing speed, no encoding
   gcframer check  TIMELINE                                parse and report shots, frames, missing files
 
-Video layers decode with ffmpeg on the CPU by default; --video-decode nvdec uses the GPU's decoder.
+On the GPU backend, render encodes with NVENC straight from GPU memory when PyNvVideoCodec is installed
+(--no-gpu-encode: copy frames to the host and encode through ffmpeg instead). Video layers decode with ffmpeg
+on the CPU by default; --video-decode nvdec uses the GPU's decoder.
 """
 from __future__ import annotations
 

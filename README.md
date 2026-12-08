@@ -2,7 +2,7 @@
 
 **GPU compositing framer: turns stills, image sequences and video clips into finished video.**
 
-![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes 144 frames in 2.2 s while the CPU is on frame 21, and the result card shows 11x faster](https://raw.githubusercontent.com/VishalRamKN/gcframer/main/docs/demo.webp)
+![A painting gains layers one at a time: camera move, firelight, animated fire, embers, caption and grain. Then the same shot renders live on the CPU and the GPU side by side: the GPU finishes all 144 frames in 1.3 s, the CPU takes 26.8 s, and the result card shows 19.9x faster](https://raw.githubusercontent.com/VishalRamKN/gcframer/main/docs/demo.webp)
 
 <sub>Made by [examples/paintings/showcase.py](https://github.com/VishalRamKN/gcframer/blob/main/examples/paintings/showcase.py): the build-up, then a replay of real per-frame timings from both backends. Painting: Aert van der Neer, *The Farrier* (1650s), The Metropolitan Museum of Art, [Open Access](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access) (CC0).</sub>
 
@@ -17,11 +17,11 @@ Measured on a laptop: Intel Core i5-12450H (12 threads) and an RTX 3050 Laptop G
 | | CPU (numpy + OpenCV) | GPU (CUDA) | Speedup |
 |---|---|---|---|
 | Demo timeline, compositing | 184 ms/frame | **8.4 ms/frame** | 22× |
-| Fire shot of the paintings example, compositing | 165 ms/frame | **15.1 ms/frame** | 11× |
-| 1080p H.264 video as the plate, with a camera move and caption | 73.9 ms/frame | **14.2 ms/frame** | 5.2× |
+| Fire shot of the paintings example, compositing | 166 ms/frame | **7.7 ms/frame** | 22× |
+| 1080p H.264 video as the plate, with a camera move and caption | 87 ms/frame | **7.1 ms/frame** | 12× |
 | Demo timeline, full render to H.264 (x264 on the CPU, NVENC on the GPU) | 4.8 fps | **111 fps** | 23× |
 
-*Compositing* means building each finished frame into host memory, without encoding (`gcframer bench`). The fire shot costs the GPU more than the demo because it resamples a 4000-pixel painting every frame. The two timelines stress different steps, so CPU and GPU costs don't rise and fall together. At the full-render rate, an hour of 24 fps video takes about 13 minutes on the GPU and 5 hours on the CPU. On the GPU, frames are encoded straight from GPU memory; copying each frame to the host and piping it to ffmpeg instead (`--no-gpu-encode`) gives 75 fps.
+*Compositing* means building each finished frame into host memory, without encoding (`gcframer bench`). At the full-render rate, an hour of 24 fps video takes about 13 minutes on the GPU and 5 hours on the CPU. On the GPU, frames are encoded straight from GPU memory; copying each frame to the host and piping it to ffmpeg instead (`--no-gpu-encode`) gives 75 fps.
 
 ## Install
 
@@ -30,7 +30,7 @@ pip install gcframer            # CPU only
 pip install "gcframer[gpu]"     # + CuPy, the CUDA runtime/NVRTC wheels and PyNvVideoCodec (no CUDA toolkit install needed)
 ```
 
-You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path.
+You also need `ffmpeg` 5.1 or newer on the PATH. NVENC is used when your ffmpeg build and driver support it. A recent NVIDIA driver is the only system requirement for the GPU path. The first GPU render after installing is slower: CuPy compiles the CUDA kernels once and caches them.
 
 ## Quick start
 
@@ -60,6 +60,28 @@ gpu = r.frame_gpu(120)                      # the same frame as float32 0..1, st
 ```
 
 `Renderer(..., overlay=fn)` calls `fn(shot, frame_index, rgb)` on every finished frame, for anything the layers don't cover. It runs on the host, so for text prefer the `text` layer, which is drawn once and blended on the GPU.
+
+## Command line
+
+| Command | What it does |
+|---|---|
+| `gcframer render TIMELINE -o out.mp4` | Render to H.264 (MP4), with the timeline's `audio` track if it has one |
+| `gcframer sheet TIMELINE -o sheet.png` | Contact sheet: start, middle and end frame of every shot |
+| `gcframer bench TIMELINE [--frames N]` | Compositing speed, without encoding |
+| `gcframer check TIMELINE` | Parse the timeline and list missing or unreadable files |
+
+Options for `render` (and, where they apply, `sheet` and `bench`):
+
+| Option | Meaning |
+|---|---|
+| `--backend auto\|cpu\|gpu` | Compositing backend (`auto`: the GPU when CuPy and an NVIDIA GPU are present) |
+| `--codec auto\|nvenc\|x264` | Encoder (`auto`: NVENC when available, else x264) |
+| `--quality N` | NVENC `cq` or x264 `crf` (default 18 / 16; lower is better and bigger) |
+| `--no-gpu-encode` | With NVENC, copy frames to the host and encode through ffmpeg instead of straight from GPU memory |
+| `--video-decode cpu\|nvdec` | Decoder for video layers |
+| `--frames A:B` / `--shots ID,ID` | Render part of the timeline. Audio is kept, in sync, for one range or one shot, and left out for several shots |
+| `--no-audio` | Leave out the timeline's audio track |
+| `-q` | No progress output |
 
 ## Timeline
 
