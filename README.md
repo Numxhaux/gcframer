@@ -270,7 +270,7 @@ pytest -q                 # GPU tests are skipped when CuPy or a GPU is missing
 GCFRAMER_BLENDER=/path/to/blender pytest -q tests/test_blender_addon.py   # the add-on, run inside Blender
 ```
 
-The Blender tests run when `GCFRAMER_BLENDER` is set or `blender` is on the PATH. CI runs them on Blender 4.2 LTS and the newest release. Changes are listed in [CHANGELOG.md](https://github.com/VishalRamKN/gcframer/blob/main/CHANGELOG.md).
+The Blender tests run when `GCFRAMER_BLENDER` is set or `blender` is on the PATH. CI runs them on Blender 4.2 (the oldest supported), 4.5 LTS and the newest release, and the main tests on Python 3.10, 3.12 and 3.15. The runners have no NVIDIA GPU, so the GPU tests only run on a machine that has one. Changes are listed in [CHANGELOG.md](https://github.com/VishalRamKN/gcframer/blob/main/CHANGELOG.md).
 
 ## Licence
 
