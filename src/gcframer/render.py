@@ -98,6 +98,23 @@ def read_image(path: str, gray: bool = False, conv=None) -> np.ndarray:
     return a
 
 
+def read_depth(path: str, layer=None) -> np.ndarray:
+    """Planar depth (h, w) float32 from an EXR's Z pass (of a render layer) or a .npy file."""
+    if path.lower().endswith(".npy"):
+        Z = np.load(path)
+        if Z.ndim != 2:
+            raise ValueError(f"{path}: depth must be a 2D array")
+        return Z.astype(np.float32)
+    if path.lower().endswith(".exr"):
+        from . import exr
+        Z = exr.depth(exr.read(path), layer)
+        if Z is None:
+            raise ValueError(f"{path}: no depth (Z) pass{' for layer ' + repr(layer) if layer else ''}; in Blender, "
+                             "enable View Layer > Passes > Z")
+        return Z
+    raise ValueError(f"{path}: depth files are .exr (Z pass) or .npy")
+
+
 def _read_display(path: str, gray: bool = False) -> np.ndarray:
     a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if a is None:
@@ -244,7 +261,22 @@ class Renderer:
         self._ember_seeds: dict = {}
         self._text_masks: dict = {}
         self._videos: dict = {}
+        self._gaps: list = []              # 3D plates: (shot id, frame, uncovered share), read lazily (no GPU sync)
         self.video_hwaccel = None          # e.g. "cuda": decode video with NVDEC inside ffmpeg
+
+    @property
+    def gaps(self) -> dict:
+        """3D shots whose plate left part of the frame uncovered: {shot id: [largest share, first, last frame]}."""
+        summary = getattr(self, "_gap_summary", {})
+        if self._gaps:
+            vals = [float(v) for _, _, v in self._gaps]
+            for (sid, g, _), gap in zip(self._gaps, vals):
+                if gap > 0.002:
+                    rec = summary.setdefault(sid, [0.0, g, g])
+                    rec[0], rec[1], rec[2] = max(rec[0], gap), min(rec[1], g), max(rec[2], g)
+            self._gaps = []
+        self._gap_summary = summary
+        return summary
 
     def close(self):
         """Stop any video decoders (they also stop when the renderer is garbage-collected)."""
@@ -328,6 +360,8 @@ class Renderer:
         """Does this layer fully replace what is under it? (opaque image at full opacity, or such a group)"""
         if float(L.opacity(lt)) < 1:
             return False
+        if isinstance(L, ImageLayer) and L.depth is not None:
+            return False                                    # reprojected: holes and edges may show what is below
         if isinstance(L, ImageLayer):
             if L.fit != "cover":
                 return False
@@ -352,7 +386,15 @@ class Renderer:
                 break
         for L in layers[first:]:
             op = float(L.opacity(lt))
-            if isinstance(L, ImageLayer):
+            if isinstance(L, ImageLayer) and L.depth is not None:
+                path, img = self._source(L, lt)
+                h, w = img.shape[:2]
+                mesh = self._mesh(L, path, img)
+                ref, cam = s.camera.reference_for(w, h), s.camera.path.at(lt)
+                plates[id(L)] = ("3d", mesh, ref, cam, h)
+                if op > 0:
+                    B = self._image3d(B, L, img, mesh, ref, cam, lt, t, op, s, g)
+            elif isinstance(L, ImageLayer):
                 path, img = self._source(L, lt)
                 h, w = img.shape[:2]
                 mv = L.move or s.move
@@ -366,9 +408,9 @@ class Renderer:
                 if op > 0:
                     B = self._image(B, L, path, img, M, lt, t, op)
             elif isinstance(L, SpriteLayer) and op > 0:
-                B = self._sprite(B, L, plates[id(L.plate)], lt, g, op)
+                B = self._sprite(B, L, self._place(L, plates, s, lt), lt, g, op)
             elif isinstance(L, ParticlesLayer) and op > 0:
-                B = self._particles(B, L, plates[id(L.plate)], lt, t, op)
+                B = self._particles(B, L, self._place(L, plates, s, lt), lt, t, op)
             elif isinstance(L, TextLayer):
                 if L.graded or not top:
                     B = self._text(B, L, s, lt)
@@ -383,6 +425,63 @@ class Renderer:
                     wm = wmask * np.float32(op)
                     B = B * (1 - wm) + Bg * wm
         return B
+
+    def _place(self, L, plates, s: Shot, lt):
+        """Where a sprite or particle emitter goes: (x, y) on screen and the size of one unit in pixels (the plate's
+        height for a 2D plate, a world unit at the point's distance in 3D), or None when behind the camera."""
+        if L.point is not None:
+            cam = s.camera.path.at(lt)
+            P = np.asarray(L.point(lt), np.float64)
+            unit_scale = 1.0
+        else:
+            plate = plates[id(L.plate)]
+            ax, ay = L.anchor(lt)
+            if not isinstance(plate[0], str):
+                Mp, w, h = plate
+                return Mp[0, 0] * ax * w + Mp[0, 2], Mp[1, 1] * ay * h + Mp[1, 2], h * Mp[0, 0]
+            from .camera3d import anchor_point
+            _, mesh, ref, cam, h = plate
+            mesh = getattr(mesh, "host", mesh)
+            hit = anchor_point(mesh, ref, ax * mesh.depth.shape[1], ay * mesh.depth.shape[0])
+            if hit is None:
+                return None
+            P, z0 = hit
+            unit_scale = h * z0 / ref.focal[1]          # the plate's height, in world units at the anchor's depth
+        xy, z = cam.project(P[None])
+        if z[0] <= 1e-6:
+            return None
+        return float(xy[0, 0]), float(xy[0, 1]), unit_scale * cam.focal[1] / float(z[0])
+
+    def _mesh(self, L: ImageLayer, path, img):
+        """The depth mesh of a 3D layer's still (built once, cached with the assets)."""
+        from .camera3d import mesh_from_depth
+        key = (path, "mesh", L.depth, L.cut, L.fill)
+        hit = self.assets.cache.get(key)
+        if hit is not None:
+            self.assets.cache.move_to_end(key)
+            return hit
+        file = path[0] if isinstance(path, tuple) else path
+        Z = read_depth(file if L.depth is True else L.depth, L.exr_layer if L.depth is True else None)
+        h, w = img.shape[:2]
+        if Z.shape != (h, w):
+            raise ValueError(f"layer {L.name or L.src!r}: depth is {Z.shape[1]}x{Z.shape[0]}, the image {w}x{h}")
+        alpha = None
+        if img.shape[2] == 4:
+            a = self.be.to_host(self._as_float(img)[..., 3])
+            alpha = np.asarray(a, np.float32)
+        mesh = self.be.mesh(mesh_from_depth(Z, alpha, L.cut, L.fill))
+        self.assets.put(key, mesh)
+        return mesh
+
+    def _image3d(self, B, L: ImageLayer, img, mesh, ref, cam, lt, t, op, s, g):
+        mx, my, cov = self.be.reproject(mesh, ref, cam, (self.W, self.H))
+        if getattr(mesh, "host", mesh).opaque:            # a plate: what it leaves uncovered shows the background
+            self._gaps.append((s.id, g, 1.0 - cov.mean(dtype=self.xp.float32)))
+            if len(self._gaps) >= 4096:
+                self.gaps                                # fold into the summary now and then
+        G = self.be.remap(img, mx, my, cov, L.interp)
+        lift = (float(L.lift_k(lt)), tuple(np.float32(L.lift_tint(lt)))) if L.has_lift else None
+        return self.be.over(B, G, lift, float(L.gain(lt)) * L.flicker.gain(t), op)
 
     def _wipe(self, wp, lt):
         """(H, 1, 1) or (1, W, 1) blend weight for a group's wipe."""
@@ -474,11 +573,11 @@ class Renderer:
             return [(a, 1.0)]
         return [(L.frames[i % n], 1.0)]
 
-    def _sprite(self, B, L: SpriteLayer, plate, lt, g, op):
+    def _sprite(self, B, L: SpriteLayer, place, lt, g, op):
         xp, W, H = self.xp, self.W, self.H
-        Mp, w, h = plate
-        ax, ay = L.anchor(lt)
-        fx, fy = Mp[0, 0] * ax * w + Mp[0, 2], Mp[1, 1] * ay * h + Mp[1, 2]
+        if place is None:
+            return B
+        fx, fy, unit = place
         parts = self._sprite_frame(L, g)
         F = None
         for path, wt in parts:
@@ -487,7 +586,7 @@ class Renderer:
         if L.mask:
             F = F * self._as_float(self.assets.get(L.mask, premultiply=False, gray=True))
         sh, sw = F.shape[:2]
-        s = float(L.height(lt)) * h * Mp[0, 0] / sh
+        s = float(L.height(lt)) * unit / sh
         if s <= 0:
             return B
         tx, ty = fx - L.pivot[0] * sw * s, fy - L.pivot[1] * sh * s
@@ -516,9 +615,11 @@ class Renderer:
         small = F[:h * ds, :w * ds].reshape(h, ds, w, ds, F.shape[2]).mean(axis=(1, 3))
         return self.be.resize_linear(self.be.blur(small, sigma), (W, H))
 
-    def _particles(self, B, L: ParticlesLayer, plate, lt, t, op):
+    def _particles(self, B, L: ParticlesLayer, place, lt, t, op):
         xp, W, H = self.xp, self.W, self.H
-        Mp, w, h = plate
+        if place is None:
+            return B
+        fx, fy, unit = place
         n = int(L.count * float(np.clip(L.density(lt), 0, 1)))
         if n <= 0:
             return B
@@ -526,9 +627,7 @@ class Renderer:
         if E is None:
             E = self._ember_seeds[id(L)] = np.random.default_rng(L.seed).random((L.count, 5))
         E = E[:n]
-        ax, ay = L.anchor(lt)
-        fx, fy = Mp[0, 0] * ax * w + Mp[0, 2], Mp[1, 1] * ay * h + Mp[1, 2]
-        s = float(L.scale(lt)) * h * Mp[0, 0]
+        s = float(L.scale(lt)) * unit
         u = (t * (L.speed[0] + L.speed[1] * E[:, 0]) + E[:, 1]) % 1
         x = fx + s * ((E[:, 2] - .5) * L.spread + L.wobble * np.sin(t * (1 + E[:, 3] * 2) + E[:, 4] * 6.3) * u)
         y = fy - s * (u * L.rise + .05)
