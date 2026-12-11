@@ -70,6 +70,32 @@ def test_timeline_errors(tmp_path):
         Timeline({"shots": [{"id": "a", "duration": 1, "layers": [{"type": "nope"}]}]}, str(tmp_path))
 
 
+@pytest.mark.parametrize("frames", ["flame[1]", "flame[[]1]/*.png"])
+def test_sprite_frame_folder_or_glob(tmp_path, frames):
+    # Use a glob-safe explicit pattern while testing a literal folder with brackets.
+    folder = tmp_path / "flame[1]"
+    folder.mkdir()
+    (folder / "02.png").touch()
+    (folder / "01.png").touch()
+    (folder / "00.png").mkdir()
+    (folder / "notes.txt").touch()
+    layers = [{"type": "image", "src": "plate.png"}, {"type": "sprite", "frames": frames, "loop_start": 1}]
+    tl = Timeline({"shots": [{"id": "a", "duration": 1, "layers": layers}]}, str(tmp_path))
+    assert tl.shots[0].layers[1].frames == [str(folder / name) for name in ("01.png", "02.png")]
+
+
+@pytest.mark.parametrize(("frames", "with_subfolder"), [("flame", False), ("flame/*.png", True)])
+def test_sprite_frames_no_files(tmp_path, frames, with_subfolder):
+    folder = tmp_path / "flame"
+    folder.mkdir()
+    if with_subfolder:
+        (folder / "nested.png").mkdir()
+    layers = [{"type": "image", "src": "plate.png"}, {"type": "sprite", "frames": frames, "loop_start": 1}]
+    with pytest.raises(FileNotFoundError) as err:
+        Timeline({"shots": [{"id": "a", "duration": 1, "layers": layers}]}, str(tmp_path))
+    assert str(err.value) == f"sprite frames {frames!r} matched nothing"
+
+
 def test_plate_transform_cover_fit():
     M = plate_transform(2560, 1440, 1920, 1080, 1.0, 0, 0)
     assert M[0, 0] == pytest.approx(.75) and M[0, 2] == pytest.approx(0)

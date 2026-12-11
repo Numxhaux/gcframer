@@ -82,6 +82,8 @@ shots:
 
 Sprites and particles attach to the first image layer of their list, or to the one named in `attach`.
 
+Sprite `frames` can be a folder (for example, `flame`), a glob such as `flame/*.png`, or an explicit list of files. A folder loads its immediate `*.png` files in filename order; glob matches also ignore directories.
+
 **Video clips.** An image layer whose `src` is a video file (`.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.mxf`) plays the clip from the shot's start at the clip's own frame rate, then holds its last frame unless `loop` is set. Clips with an alpha channel (ProRes 4444, VP9 WebM) are composited with their transparency. Set `audio: true` (or a volume, or `{volume, fade_in, fade_out}`) to keep the clip's own sound, in sync with its picture. Limit: clips with a variable frame rate, such as phone recordings, are timed by their average rate, so convert them to a constant rate first (`ffmpeg -i in.mp4 -fps_mode cfr -r 30 out.mp4`) if exact timing matters.
 
 **Camera moves.** `zoom` scales the image from its fitted size, `pan` moves it within the room the zoom leaves (-1..1 per axis), and `offset` shifts it on screen by fractions of the frame width and height (y down), which also works at zoom 1; each goes from its start value to its end value over the shot, with `ease` from 0 (constant speed) to 1 (smooth start and stop). Outside an image with `border: constant` the layers below show through.

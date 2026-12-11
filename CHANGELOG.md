@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Sprite layers now accept a folder of PNG frames and report when no files match.
+
 ## 0.6.1
 
 - The CUDA kernels are now `.cu` files in `src/gcframer/kernels/` (warp, compositing, 3D reprojection, NV12 encoding) instead of strings inside the Python modules. No change to what they compute.
