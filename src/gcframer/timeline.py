@@ -246,7 +246,10 @@ class SpriteLayer(Layer):
         fr = d["frames"]
         if isinstance(fr, str):
             import glob
-            fr = sorted(glob.glob(os.path.join(base, fr)))
+            pattern = os.path.join(base, fr)
+            if os.path.isdir(pattern):
+                pattern = os.path.join(glob.escape(pattern), "*.png")
+            fr = sorted(path for path in glob.glob(pattern) if os.path.isfile(path))
             if not fr:
                 raise FileNotFoundError(f"sprite frames {d['frames']!r} matched nothing")
         else:
