@@ -33,6 +33,7 @@ def test_blender_stills_preflight(tmp_path):
     """Missing inputs stop stills in both modes; valid marker inputs still render."""
     import cv2
     cv2.imwrite(str(tmp_path / "sample.png"), np.zeros((16, 16, 3), np.uint8))
+    cv2.imwrite(str(tmp_path / "flame_001.jpg"), np.zeros((16, 16, 3), np.uint8))
     parent = tmp_path / "addon"
     parent.mkdir()
     os.symlink(os.path.join(ROOT, "blender"), parent / "gcframer_addon")
