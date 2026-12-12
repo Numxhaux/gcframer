@@ -630,8 +630,8 @@ def _check_still_inputs(scene):
             if not settings.fire:
                 continue
             if not settings.frames or not any(
-                    os.path.isfile(p) and p.lower().endswith(".png") for p in glob.iglob(_frames_glob(settings.frames))):
-                problems.append(f"{obj.name}: Frames matches no PNG files ({settings.frames or 'not set'})")
+                    os.path.isfile(p) for p in glob.iglob(_frames_glob(settings.frames))):
+                problems.append(f"{obj.name}: Frames matches no files ({settings.frames or 'not set'})")
             if settings.mask:
                 inputs.append((f"{obj.name} mask", bpy.path.abspath(settings.mask)))
     for name, path in inputs:
