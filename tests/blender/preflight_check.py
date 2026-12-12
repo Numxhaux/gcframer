@@ -45,14 +45,25 @@ fire.gcframer.frames = str(frames)
 fire.gcframer.mask = str(work / "missing-mask.png")
 g.audio = str(work / "soundtrack.wav")
 g.output_dir = str(work / "output")
-blocked("Campfire: Frames matches no PNG", "Campfire mask", "Soundtrack", "soundtrack.wav")
+blocked("Campfire: Frames matches no files", "Campfire mask", "Soundtrack", "soundtrack.wav")
 assert not list((work / "output" / "stills").glob("*"))
+
+# An unset Frames field on an enabled fire object intentionally stops rendering.
+fire.gcframer.frames = ""
+blocked("Campfire: Frames matches no files (not set)")
+fire.gcframer.frames = str(frames)
 
 # A real filename and a writable output allow rendering, including literal brackets in the frame directory.
 shutil.copyfile(work / "sample.png", frames / "001.png")
 fire.gcframer.mask, g.audio = "", ""
 assert gcframer_addon.render_stills(bpy.context) == 1
 assert len(list((work / "output" / "stills").glob("*.png"))) == 1
+
+# An explicit glob accepts any matching file format supported by the CLI.
+fire.gcframer.frames = str(work / "flame_*.jpg")
+g.output_dir = str(work / "jpeg-glob")
+assert gcframer_addon.render_stills(bpy.context) == 1
+assert len(list((work / "jpeg-glob" / "stills").glob("*.png"))) == 1
 
 # Sequencer: missing active media is caught; muted media and off-range strips aren't consumed.
 g.source, g.output_dir = "SEQUENCER", str(work / "sequence")
