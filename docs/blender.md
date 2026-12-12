@@ -18,8 +18,10 @@ The add-on in [`blender/`](https://github.com/VishalRamKN/gcframer/tree/main/ble
 | *Write Timeline* | Saves `timeline.json` in the output folder, to edit or render by hand |
 
 Before rendering stills, the add-on checks the output folder and any source files that the selected mode uses,
-such as a soundtrack, fire PNGs and their masks, or media on active Sequencer strips. If something is missing
-or the output is not writable, it lists the problems together without rendering any stills.
+such as a soundtrack, fire frames and their masks, or media on active Sequencer strips. A folder in Frames
+still selects PNG files; an explicit glob can match other image formats. Fire objects with Frames unset
+are reported as missing inputs. If an input is missing or the output is not writable, the add-on lists the
+problems together without rendering any stills.
 
 ## Source: Markers
 
